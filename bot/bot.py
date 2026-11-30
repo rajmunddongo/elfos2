@@ -36,6 +36,172 @@ def as_int(x):
     return None
 
 
+# --------------------------------------------------------------------------- graphs and distances
+INF = 65535              # "unreachable" in every distance table (fits array('H'))
+
+
+def build_adj(n, graph, slow, slow_ticks, blocked=frozenset()):
+    """adj[u] = [(v, ticks), ...] sorted by v.
+
+    `graph` is init's {node: {node: weight}} (keys may be strings).  A road touching a node
+    in `slow` takes max(weight, slow_ticks).  Roads in `blocked` (as (low, high) pairs) are
+    left out: that is the map the Elves walk on.
+    """
+    adj = [[] for _ in range(n)]
+    for us, nbrs in graph.items():
+        u = int(us)
+        for vs, w in nbrs.items():
+            v = int(vs)
+            if ((u, v) if u < v else (v, u)) in blocked:
+                continue
+            if u in slow or v in slow:
+                w = max(w, slow_ticks)
+            adj[u].append((v, w))
+    for row in adj:
+        row.sort()
+    return adj
+
+
+def dial_row(adj, src):
+    """Distances from one node (bucket search).  A plain list, INF where unreachable."""
+    dist = [INF] * len(adj)
+    dist[src] = 0
+    buckets = {0: [src]}
+    d = 0
+    last = 0
+    while d <= last:
+        bucket = buckets.pop(d, None)
+        if bucket:
+            for u in bucket:
+                if dist[u] != d:
+                    continue
+                for v, w in adj[u]:
+                    nd = d + w
+                    if nd < dist[v]:
+                        dist[v] = nd
+                        if nd in buckets:
+                            buckets[nd].append(v)
+                        else:
+                            buckets[nd] = [v]
+                            if nd > last:
+                                last = nd
+        d += 1
+    return dist
+
+
+class Apsp:
+    """All-pairs distances by a breadth-first search from every node at once.
+
+    Each node holds one big integer with one bit per source.  `ring[t % m][v]` has the bit
+    of every source that first reached v at time t; a source reaches v at time t when it
+    reached a neighbour u at time t - weight(u, v).  The distance t is recorded in binary:
+    `planes[j][v]` collects the sources whose distance to v has bit j set.  At the end the
+    planes are unpacked into one array('H') row per node.  `run` can stop and resume.
+    """
+
+    def __init__(self, n, adj):
+        self.n = n
+        self.rows = None
+        self.m = max((w for row in adj for _, w in row), default=1) + 1
+        self.by_weight = []                   # per node: [(weight, (neighbours...)), ...]
+        for row in adj:
+            groups = {}
+            for u, w in row:
+                groups.setdefault(w, []).append(u)
+            self.by_weight.append([(w, tuple(us)) for w, us in sorted(groups.items())])
+        self.full = (1 << n) - 1
+        self.active = list(range(n))          # nodes some source has not reached yet
+        self.reached = [1 << v for v in range(n)]
+        self.ring = [None] * self.m           # None marks a time with nothing new
+        self.ring[0] = list(self.reached)
+        self.planes = []
+        self.t = 0
+        self.idle = 0
+        self.left = n * n - n                 # pairs not reached yet
+
+    def run(self, deadline):
+        """Work until `deadline` (a time.perf_counter() value).  True once `rows` is ready."""
+        if self.rows is not None:
+            return True
+        n, m, ring, reached, planes = self.n, self.m, self.ring, self.reached, self.planes
+        by_weight = self.by_weight
+        clock = time.perf_counter
+        while self.left > 0 and self.idle < m:
+            if clock() >= deadline:
+                return False
+            t = self.t + 1
+            while t >> len(planes):
+                planes.append([0] * n)
+            mine = [planes[j] for j in range(len(planes)) if (t >> j) & 1]
+            lag = [None] * m
+            for w in range(1, m):
+                lag[w] = ring[(t - w) % m]
+            new = [0] * n
+            found = 0
+            if not t & 15:                    # now and then, forget the nodes that are complete
+                full = self.full
+                self.active = [v for v in self.active if reached[v] != full]
+            for v in self.active:
+                seen = reached[v]
+                union = seen
+                for w, us in by_weight[v]:
+                    front = lag[w]
+                    if front is not None:
+                        for u in us:
+                            union |= front[u]
+                if union != seen:
+                    fresh = union ^ seen
+                    reached[v] = union
+                    new[v] = fresh
+                    for plane in mine:
+                        plane[v] |= fresh
+                    found += fresh.bit_count()
+            self.t = t
+            if found:
+                ring[t % m] = new
+                self.left -= found
+                self.idle = 0
+            else:
+                ring[t % m] = None
+                self.idle += 1
+        self._finish()
+        return True
+
+    def _finish(self):
+        from array import array
+        n = self.n
+        to_bytes = bytes.maketrans(b"01", b"\x00\x01")
+        rows = []
+        for v in range(n):
+            low = high = 0
+            for j, plane in enumerate(self.planes):
+                mask = plane[v]
+                if mask:
+                    # one byte per source, 1 where this bit of the distance is set
+                    digits = int.from_bytes(bin(mask)[2:].encode().translate(to_bytes)[::-1], "little")
+                    if j < 8:
+                        low |= digits << j
+                    else:
+                        high |= digits << (j - 8)
+            raw = bytearray(2 * n)
+            raw[0::2] = low.to_bytes(n, "little")
+            raw[1::2] = high.to_bytes(n, "little")
+            row = array("H")
+            row.frombytes(bytes(raw))
+            if sys.byteorder != "little":
+                row.byteswap()
+            rows.append(row)
+        if self.left > 0:                     # some pairs are not connected at all
+            for v in range(n):
+                seen = self.reached[v]
+                row = rows[v]
+                for s in range(n):
+                    if not (seen >> s) & 1:
+                        row[s] = INF
+        self.rows = rows
+        self.ring = self.planes = self.reached = self.by_weight = self.active = None
+
+
 # --------------------------------------------------------------------------- fallbacks
 def fallback_moves(obs):
     """The starter kit's move: the first legal target, or stay."""
