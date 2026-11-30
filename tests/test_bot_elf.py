@@ -96,6 +96,18 @@ class ElfMoveTest(unittest.TestCase):
         legal = h.obs_for("elf")["my"][1]["legal_targets"]
         self.assertTrue(out[1] is None or out[1] in legal)
 
+    def test_out_of_time_an_elf_just_steps_toward_its_nearest_house(self):
+        # as in the contested test above the careful choice is 6; without time it is the nearest house
+        spec = make_spec(path(12), {0: 3, 1: 9}, elf_starts=[5], goblin_starts=[2], t_max=60)
+        h, b = elf_side(spec, {"0": [0, 1]}, [5], [2])
+        self.assertEqual(moves(b, h), [6])
+        budget = botmod.TICK_BUDGET
+        botmod.TICK_BUDGET = 0.0
+        try:
+            self.assertEqual(moves(b, h), [4])
+        finally:
+            botmod.TICK_BUDGET = budget
+
     def test_an_elf_on_a_road_gets_no_move(self):
         spec = make_spec([(0, 1, 3), (1, 2, 1)], {0: 2}, elf_starts=[0], goblin_starts=[2], t_max=60)
         h, b = elf_side(spec, {"0": [0]}, [0], [2])

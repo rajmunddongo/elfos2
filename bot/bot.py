@@ -828,7 +828,7 @@ class Bot:
                 moves.append(None)
                 continue
             dests = [self.gift_dests[int(g)] for g in gifts]        # in carry order
-            if full:
+            if full and time.perf_counter() - self.started < TICK_BUDGET:
                 moves.append(self._elf_step(unit["idx"], node, legal, dests, threats, tick))
             else:
                 moves.append(self._elf_simple(node, legal, dests))
@@ -1198,12 +1198,17 @@ class Bot:
             [g for g in obs["goblins"] if g.get("transit") or (g.get("destroy_timer") or 0) > 0],
             self.destroy_ticks)] + self.decided
         taken = self.taken
+        clock = time.perf_counter
         for eidx, y, r, _ in targets:
             group = groups[eidx]
             if not group:
                 continue
             from_elf = DE[y]
             to_elf = DG[y]
+            if clock() - self.started >= TICK_BUDGET:       # out of time: just close in
+                for i, x, legal, _ in group:
+                    moves[i] = self._hop(x, legal, to_elf)
+                continue
             skip = self.not_dest.get(eidx, ())
             # every node that may still be a destination, nearest to the elf first; beyond
             # the nearest COVER_NEAR only every k-th one, each standing for k nodes
@@ -1229,6 +1234,9 @@ class Bot:
                         cover[j] = c
             group.sort(key=lambda f: (to_elf[f[1]], f[0]))
             for i, x, legal, dwell in group:
+                if clock() - self.started >= TICK_BUDGET:
+                    moves[i] = self._hop(x, legal, to_elf)
+                    continue
                 base = to_elf[x]
                 options = [(v, ticks_of[x][v], DG[v]) for v in legal]
                 if dwell < limit:

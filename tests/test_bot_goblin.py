@@ -98,6 +98,20 @@ class GoblinMoveTest(unittest.TestCase):
         out = moves(b, h)
         self.assertNotEqual(out[0], out[1])
 
+    def test_out_of_time_the_remaining_goblins_just_close_in(self):
+        # same position as above; with no thinking time left both take the direct step
+        spec = make_spec(grid(7, 7), {0: 0, 1: 6, 2: 42, 3: 48}, n_goblins=2, elf_starts=[24],
+                         goblin_starts=[21, 21], t_max=60)
+        h, b = goblin_side(spec, {"0": [0, 1, 2, 3]}, [24], [21, 21])
+        moves(b, h)                               # first move builds the tables
+        budget = botmod.TICK_BUDGET
+        botmod.TICK_BUDGET = 0.0
+        try:
+            out = moves(b, h)
+        finally:
+            botmod.TICK_BUDGET = budget
+        self.assertEqual(out, [22, 22])
+
     def test_at_the_dwell_limit_it_never_answers_stay(self):
         spec = make_spec(path(12), {0: 11, 1: 0}, elf_starts=[9], goblin_starts=[2], t_max=60)
         h, b = goblin_side(spec, {"0": [0, 1]}, [9], [2])
