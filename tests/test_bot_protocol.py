@@ -113,6 +113,13 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(reply["type"], "action")
         self.assertIsInstance(reply["tick"], int)
 
+    def test_a_damaged_obs_never_puts_anything_but_nodes_in_the_moves(self):
+        b = botmod.Bot()
+        obs = {"tick": 4, "my": [{"legal_targets": ["x", 2]}, {"legal_targets": "23"}, "unit", {}]}
+        with contextlib.redirect_stderr(io.StringIO()):
+            reply = b.handle({"type": "obs", "obs": obs})
+        self.assertEqual(reply, {"type": "action", "tick": 4, "moves": [None, None, None, None]})
+
     def test_other_messages_get_no_reply(self):
         b = botmod.Bot()
         self.assertIsNone(b.handle({"type": "game_over", "result": {}}))

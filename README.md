@@ -25,6 +25,7 @@ nothing else.
 | `tests/` | `python -m unittest discover -s tests` (about 40 s). |
 | `docs/rules-notes.md` | The rules as the simulator implements them, and where it may differ from the site. |
 | `docs/results.md` | Measured results and what tuning showed. |
+| `docs/decisions.md` | Every call made while building, and what it costs if it was wrong. |
 | `docs/superpowers/` | The design and the implementation plan. |
 
 The simulator was written from the rules pages because the site's player kit was not at

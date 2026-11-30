@@ -608,7 +608,7 @@ def fallback_moves(obs):
     moves = []
     for unit in obs.get("my") or []:
         targets = unit.get("legal_targets") if isinstance(unit, dict) else None
-        moves.append(targets[0] if targets else None)
+        moves.append(as_int(targets[0]) if isinstance(targets, list) and targets else None)
     return moves
 
 
