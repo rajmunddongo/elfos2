@@ -571,6 +571,26 @@ def catch_risk(D_row, gob, ticks, sure=False):
     return risk
 
 
+# --------------------------------------------------------------------------- goblin moves
+COVER_NODES = 160        # nodes around an elf the goblins try to be able to reach in time
+KAPPA = 0.15             # pull toward the elf, per step of extra distance
+SAME_NODE = 0.4          # two goblins taking the same step: worth this much less
+BALANCE_STEPS = 2.0      # steps a goblin would rather walk than crowd an elf that has company
+
+
+def meet_plan(d, r, max_dwell):
+    """Can a goblin d ticks from a node meet an elf that arrives there in r ticks?
+
+    "go": walk there now.  "wait": it would get there too early to be allowed to stand
+    until the elf comes.  None: it cannot be there in time.
+    """
+    if d > r + 1:
+        return None
+    if d < r - 1 - max_dwell:
+        return "wait"
+    return "go"
+
+
 # --------------------------------------------------------------------------- fallbacks
 def fallback_moves(obs):
     """The starter kit's move: the first legal target, or stay."""
@@ -689,6 +709,15 @@ class Bot:
         self.stall = {}           # elf index -> ticks in a row it only dodged
         self.scale = None         # ticks per step on this map, measured on the first move
         self.gamma = 0.97
+        # what the goblins learn by watching
+        self.prev_elves = None    # last tick's elves, by index
+        self.prev_score = 0
+        self.expect = []          # (goblin, elf): catches ordered last tick
+        self.fruitless = {}       # elf -> catches in a row that took nothing
+        self.empty = set()        # elves that carry nothing
+        self.not_dest = {}        # elf -> nodes it visited without delivering
+        self.delivered_at = set() # nodes where a gift was delivered
+        self.gscale = None
 
     def _ensure_maps(self, obs):
         """Maps from what the obs reports, in case a draft step was missed or overruled."""
@@ -948,9 +977,195 @@ class Bot:
         return best
 
     # ---- every tick: goblins
+    def _watch(self, obs):
+        """Learn from one tick: who carries nothing, which nodes are not destinations."""
+        elves = {e["idx"]: e for e in obs["elves"]}
+        score = obs.get("score") or 0
+        if self.prev_elves is None:
+            for i, e in elves.items():
+                self.not_dest[i] = {e["node"]} if e["node"] is not None else set()
+        else:
+            timers = {g["idx"]: (g.get("destroy_timer") or 0) for g in obs["goblins"]}
+            for gidx, eidx in self.expect:
+                if timers.get(gidx, 0) > 0:
+                    self.fruitless[eidx] = 0
+                else:                                       # it stepped onto the elf and took nothing
+                    self.fruitless[eidx] = self.fruitless.get(eidx, 0) + 1
+                    if self.fruitless[eidx] >= 2:
+                        self.empty.add(eidx)
+            arrived = [i for i, e in elves.items()
+                       if e["node"] is not None and i in self.prev_elves
+                       and self.prev_elves[i]["node"] != e["node"]]
+            if score <= self.prev_score:
+                for i in arrived:
+                    self.not_dest.setdefault(i, set()).add(elves[i]["node"])
+            elif len(arrived) == 1:
+                i = arrived[0]
+                self.delivered_at.add(elves[i]["node"])
+                self.empty.discard(i)                       # it just delivered: it carries gifts
+                self.fruitless[i] = 0
+        if len(self.empty) >= len(elves) and \
+                any(g.get("status") == "carried" for g in obs.get("gifts") or []):
+            self.empty.clear()                              # somebody still carries: we were wrong
+            self.fruitless.clear()
+        self.prev_elves = elves
+        self.prev_score = score
+        self.expect = []
+
+    def _hop(self, x, legal, row):
+        """The neighbour on a shortest way to the node whose distance row is `row`."""
+        ticks = self.ticks[x]
+        return min(legal, key=lambda v: (ticks[v] + row[v], v))
 
     def _goblin_moves(self, obs):
-        return fallback_moves(obs)
+        self._ensure_maps(obs)
+        self._watch(obs)
+        my = obs["my"]
+        moves = [None] * len(my)
+        elves = [e for e in obs["elves"] if e["idx"] not in self.empty] or list(obs["elves"])
+        if not elves:
+            return moves
+        DG, ticks_of, limit = self.DG, self.ticks, self.max_dwell - 1
+        # each elf: (index, node it acts from, ticks until it acts, node it left or None)
+        targets = []
+        for e in elves:
+            road = e.get("transit")
+            if road:
+                targets.append((e["idx"], road["to"], road["weight"] - road["progress"], road["frm"]))
+            else:
+                targets.append((e["idx"], e["node"], 0, None))
+        state = {g["idx"]: g for g in obs["goblins"]}
+        rest = []
+        for i, unit in enumerate(my):
+            g = state.get(unit["idx"]) or {}
+            x, legal = unit["node"], unit["legal_targets"]
+            if x is None or not legal or (g.get("destroy_timer") or 0) > 0:
+                continue
+            dwell = g.get("dwell") or 0
+            # 1. an elf standing on our node or one 1-tick road away: a certain catch
+            caught = False
+            for eidx, y, r, _ in targets:
+                if r == 0 and (x == y or (ticks_of[x].get(y) == 1 and y in legal)):
+                    moves[i] = None if x == y else y
+                    self.expect.append((unit["idx"], eidx))
+                    caught = True
+                    break
+            if caught:
+                continue
+            # 2. an elf committed to a road: be on the node where it arrives
+            meet = None
+            for eidx, y, r, frm in targets:
+                if r > 0:
+                    d = DG[y][x]
+                    if meet_plan(d, r, self.max_dwell) == "go" and (meet is None or d < meet[0]):
+                        meet = (d, y, frm)
+            if meet is not None:
+                d, y, frm = meet
+                if x != y:
+                    moves[i] = self._hop(x, legal, DG[y])
+                elif dwell < limit:
+                    moves[i] = None                         # wait for it
+                else:                                       # may not stand here: meet it on its road
+                    moves[i] = frm if frm in legal else self._hop(x, legal, DG[y])
+                continue
+            rest.append((i, x, legal, dwell))
+        if rest:
+            if self.DG.complete and self.DE.complete:
+                self._cover(rest, targets, obs, moves)
+            else:                                           # tables not ready: just close in
+                for i, x, legal, _ in rest:
+                    y = min(targets, key=lambda t: (DG[t[1]][x] + t[2], t[0]))[1]
+                    moves[i] = self._hop(x, legal, DG[y])
+        return moves
+
+    def _goblin_scale(self):
+        """Ticks in one step on this map: the usual shortest road out of a node."""
+        short = sorted(min(w for _, w in row) for row in self.adjG if row)
+        return float(max(1, short[len(short) // 2])) if short else 1.0
+
+    def _cover(self, rest, targets, obs, moves):
+        """Moves for the goblins that have no catch to make this tick.
+
+        Around each elf, a node counts as covered when some goblin can be on it no later
+        than one tick after the elf could.  Each goblin in turn, nearest first, takes the
+        step that adds the most cover, with a small pull toward the elf.  That spreads the
+        goblins around the elf instead of lining them up behind it.
+        """
+        DG, DE, ticks_of, n = self.DG, self.DE, self.ticks, self.n
+        if self.gscale is None:
+            self.gscale = self._goblin_scale()
+        scale = self.gscale
+        limit = self.max_dwell - 1
+        reach = int(6 * scale) + 2                          # later than this covers nothing
+        soft = [1.0] + [1.0 / (1.0 + d / scale) ** 2 for d in range(1, reach + 1)]
+        # which elf each goblin works on: the nearest, less so if that elf already has company
+        load = {t[0]: 0 for t in targets}
+        groups = {t[0]: [] for t in targets}
+        for f in sorted(rest, key=lambda f: min(DG[t[1]][f[1]] + t[2] for t in targets)):
+            x = f[1]
+            t = min(targets, key=lambda t: (DG[t[1]][x] + t[2] + BALANCE_STEPS * scale * load[t[0]], t[0]))
+            load[t[0]] += 1
+            groups[t[0]].append(f)
+        busy = [(node, wait) for node, wait, _ in goblin_threats(
+            [g for g in obs["goblins"] if g.get("transit") or (g.get("destroy_timer") or 0) > 0],
+            self.destroy_ticks)]
+        taken = {}
+        for eidx, y, r, _ in targets:
+            group = groups[eidx]
+            if not group:
+                continue
+            from_elf = DE[y]
+            to_elf = DG[y]
+            skip = self.not_dest.get(eidx, ())
+            nodes = [v for v in heapq.nsmallest(COVER_NODES + 40, range(n), key=from_elf.__getitem__)
+                     if from_elf[v] < INF and v != y and v not in skip
+                     and v not in self.delivered_at][:COVER_NODES]
+            if not nodes:
+                for i, x, legal, _ in group:
+                    moves[i] = self._hop(x, legal, to_elf)
+                continue
+            due = [r + from_elf[v] + 1 for v in nodes]      # be there by then
+            worth = [1.0 / (2.0 + (r + from_elf[v]) / scale) for v in nodes]
+            cover = [0.0] * len(nodes)
+            for node, wait in busy:
+                row = DG[node]
+                for j, v in enumerate(nodes):
+                    late = wait + row[v] - due[j]
+                    c = 1.0 if late <= 0 else (soft[late] if late <= reach else 0.0)
+                    if c > cover[j]:
+                        cover[j] = c
+            group.sort(key=lambda f: (to_elf[f[1]], f[0]))
+            for i, x, legal, dwell in group:
+                base = to_elf[x]
+                options = [(v, ticks_of[x][v], DG[v]) for v in legal]
+                if dwell < limit:
+                    options.append((None, 1, DG[x]))       # standing still costs a tick
+                best_gain, best = -1e18, options[0]
+                for opt in options:
+                    v, w, row = opt
+                    gain = 0.0
+                    for node, when, have, value in zip(nodes, due, cover, worth):
+                        late = w + row[node] - when
+                        if late <= 0:
+                            if have < 1.0:
+                                gain += value * (1.0 - have)
+                        elif late <= reach:
+                            c = soft[late]
+                            if c > have:
+                                gain += value * (c - have)
+                    extra = w + (to_elf[v] if v is not None else base) - base
+                    gain -= KAPPA * extra / scale + SAME_NODE * taken.get(v if v is not None else x, 0)
+                    if gain > best_gain:
+                        best_gain, best = gain, opt
+                v, w, row = best
+                moves[i] = v
+                spot = v if v is not None else x
+                taken[spot] = taken.get(spot, 0) + 1
+                for j, node in enumerate(nodes):
+                    late = w + row[node] - due[j]
+                    c = 1.0 if late <= 0 else (soft[late] if late <= reach else 0.0)
+                    if c > cover[j]:
+                        cover[j] = c
 
 
 # --------------------------------------------------------------------------- main loop
