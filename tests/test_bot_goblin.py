@@ -2,6 +2,7 @@ import contextlib
 import copy
 import io
 import unittest
+from unittest.mock import patch
 
 from helpers import grid, make_spec, path
 import bot as botmod
@@ -274,7 +275,10 @@ class GoblinHeadingTest(unittest.TestCase):
     def test_heading_biases_forward_houses_without_increasing_total_coverage(self):
         self.arrive_at_four()
         nodes, worth = [2, 8], [2.0, 2.0]
-        weighted = self.bot._heading_weights(0, nodes, worth, 4)
+        # Official games regressed with the prior, so production coverage ignores it.
+        self.assertEqual(self.bot._heading_weights(0, nodes, worth, 4), worth)
+        with patch.object(botmod, "HEADING_FORWARD", 2.0):
+            weighted = self.bot._heading_weights(0, nodes, worth, 4)
         self.assertGreater(weighted[1], weighted[0])
         self.assertAlmostEqual(sum(weighted), sum(worth))
         self.assertEqual(worth, [2.0, 2.0])

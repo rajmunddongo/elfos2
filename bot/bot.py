@@ -593,7 +593,7 @@ SAME_NODE = 0.4          # two goblins taking the same step: worth this much les
 BALANCE_STEPS = 2.0      # steps a goblin would rather walk than crowd an elf that has company
 CORNER_TICKS = 3         # goblins this close to a standing elf work on cornering it
 STAY_ODDS = 0.5          # how likely the elf is to stand still, next to 1.0 for each step
-HEADING_FORWARD = 2.0    # spatial maps: prior weight of houses ahead of an observed road
+HEADING_FORWARD = 1.0    # direction bias disabled: it regressed against official spatial opponents
 HEADING_TTL_STEPS = 2.0  # forget a direction after this many map steps without movement
 
 

@@ -30,6 +30,7 @@ nothing else.
 | `docs/results.md` | Measured results and what tuning showed. |
 | `docs/game-review.md` | Findings from the PDFs and 72 official game logs, fixes and validation. |
 | `docs/game-review-v3.md` | Version-3 official results and the experiments behind the next changes. |
+| `docs/game-review-v4.md` | Version-4 regression, direction-bias correction and dashboard discrepancy. |
 | `docs/implementation-results.md` | Current implementation, regression checks, timings and comparisons. |
 | `docs/decisions.md` | Every call made while building, and what it costs if it was wrong. |
 | `docs/superpowers/` | The design and the implementation plan. |
@@ -81,8 +82,8 @@ is a lookup.
 - Goblins close to an elf take away its next steps. The others take the step that leaves
   the elf the fewest houses it can reach first, which spreads them around it instead of
   lining them up behind it.
-- On spatial maps, observed travel direction gives likely destinations twice the
-  prior weight. Deliveries, reversals, stale headings and unknown moves clear that prior.
+- Coverage uses unweighted destination estimates. Experimental direction weighting
+  is disabled after it regressed against all three official opponents on spatial maps.
 
 **Safety**
 - Any error in a decision falls back to the starter kit's answer for that message.

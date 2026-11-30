@@ -1,5 +1,8 @@
 # Implemented improvements and verification
 
+Historical verification for `a9be948` follows. Its official version-4 results
+and the subsequent direction-bias correction are in [game-review-v4.md](game-review-v4.md).
+
 Baseline: committed version 3, `9d3b2ba`. Candidate: the working tree bot after
 spatial heading coverage, movement-aware recovery and short escape planning.
 These are local comparisons on identical maps; no official practice games have
