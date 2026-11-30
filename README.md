@@ -21,6 +21,7 @@ nothing else.
 | `sim/` | A local simulator: map generator, the rules, a match runner, baseline bots. |
 | `sim/replay.py` | Imports official replay maps and reconstructs protocol observations. |
 | `tools/bench.py` | Plays games between two bots over many maps. |
+| `tools/bench_replays.py` | Compares bots locally on identical map shapes from official exports. |
 | `tools/tune.py` | Compares settings of the bot, one role at a time. |
 | `tools/analyze_games.py` | Reports results, unfinished gifts, waits and cycles from downloaded replays. |
 | `tools/make_zip.py` | Builds the upload. |
@@ -28,6 +29,8 @@ nothing else.
 | `docs/rules-notes.md` | The rules as the simulator implements them, and where it may differ from the site. |
 | `docs/results.md` | Measured results and what tuning showed. |
 | `docs/game-review.md` | Findings from the PDFs and 72 official game logs, fixes and validation. |
+| `docs/game-review-v3.md` | Version-3 official results and the experiments behind the next changes. |
+| `docs/implementation-results.md` | Current implementation, regression checks, timings and comparisons. |
 | `docs/decisions.md` | Every call made while building, and what it costs if it was wrong. |
 | `docs/superpowers/` | The design and the implementation plan. |
 
@@ -43,6 +46,7 @@ python -m sim.play mine mine --proc --nodes 1500     # over the real protocol, w
 python tools/bench.py mine greedy --seeds 0-23       # full games, both halves
 python tools/tune.py mine mine:LAMBDA=0.8 --seeds 0-11   # try a setting
 python tools/analyze_games.py /path/to/sleigh-and-seek-games
+python tools/bench_replays.py /path/to/sleigh-and-seek-games old_bot.py mine --role both
 ```
 
 Bot names: `mine` (`bot/bot.py`), `greedy`, `starter`, `random`, or a path to any `.py` bot.
@@ -60,8 +64,12 @@ is a lookup.
 - Every tick it weighs short routes: gifts delivered, minus the goblins that could be
   waiting, minus the risk of the way back out. It accounts for head-on catches and
   for goblins reaching the end of a long road before the elf.
-- If its carrying list stops changing for too long, it commits to one destination
-  and chooses safe steps along a shortest route, preventing endless waits and cycles.
+- Recovery tracks standing, repeated arrival cycles, and distance progress, including
+  time on roads. A long useful journey can continue without triggering recovery.
+- Short escape routes account for arrival times and goblin destroy timers, retain
+  their destination through the planned moves, and rejoin closer to that destination.
+  Normal routing uses them for committed head-on threats; recovery can use them to
+  escape unsafe roads. Extra travel is bounded until a gift is delivered or caught.
 - It places no slow tiles.
 
 **Goblins**
@@ -73,6 +81,8 @@ is a lookup.
 - Goblins close to an elf take away its next steps. The others take the step that leaves
   the elf the fewest houses it can reach first, which spreads them around it instead of
   lining them up behind it.
+- On spatial maps, observed travel direction gives likely destinations twice the
+  prior weight. Deliveries, reversals, stale headings and unknown moves clear that prior.
 
 **Safety**
 - Any error in a decision falls back to the starter kit's answer for that message.
@@ -82,5 +92,5 @@ is a lookup.
 ## Settings
 
 The constants at the top of each section of `bot/bot.py` are the knobs. `docs/results.md`
-says which ones mattered. Open ideas: a slow-tile placement that helps, and reading an
-elf's heading to guess where it is going.
+says which ones mattered. Open ideas include slow-tile placement and route planning
+against free goblins whose future moves are uncertain.

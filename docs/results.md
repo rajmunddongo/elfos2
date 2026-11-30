@@ -1,5 +1,8 @@
 # Results on the local simulator
 
+The current implementation and its comparisons are in
+[implementation-results.md](implementation-results.md).
+
 The later review against the PDFs and 72 official game logs, including current
 comparisons, is in [game-review.md](game-review.md). The measurements below
 describe the original version before those fixes.

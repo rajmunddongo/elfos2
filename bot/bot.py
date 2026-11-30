@@ -536,6 +536,11 @@ EXIT_WEIGHT = 0.3        # how much the risk of the way out of a house counts
 DETOUR_STEPS = 6.0       # steps of detour worth paying to avoid one expected catch
 STALL_STEPS = 15.0       # after this many steps of dodging, any trade is taken
 RECOVERY_STEPS = 30.0    # without a delivery/catch, commit to a house after this many steps
+RECOVERY_WANDER_STEPS = 120.0  # hard bound on roaming without delivering or losing a gift
+ROUTE_HOPS = 4          # maximum edges in a retained escape route
+ROUTE_EXTRA = 2.0       # extra walking ticks, in map steps, per unchanged carrying list
+ROUTE_MIN_GAIN = 0.25   # require this much improvement in risk plus travel cost
+ROUTE_UNCERTAIN = False  # normal routing detours only around already committed road threats
 ENDGAME_STEPS = 50.0     # this close to the end an undelivered gift is lost anyway
 HARD_ENTRY_STEPS = 3.0   # a house whose shortest road in is longer than this many steps is "hard"
 HARD_VALUE = 0.6         # what losing a gift for a hard house costs, next to 1.0 for any other
@@ -588,6 +593,8 @@ SAME_NODE = 0.4          # two goblins taking the same step: worth this much les
 BALANCE_STEPS = 2.0      # steps a goblin would rather walk than crowd an elf that has company
 CORNER_TICKS = 3         # goblins this close to a standing elf work on cornering it
 STAY_ODDS = 0.5          # how likely the elf is to stand still, next to 1.0 for each step
+HEADING_FORWARD = 2.0    # spatial maps: prior weight of houses ahead of an observed road
+HEADING_TTL_STEPS = 2.0  # forget a direction after this many map steps without movement
 
 
 def meet_plan(d, r, max_dwell):
@@ -720,11 +727,17 @@ class Bot:
         self.DG = self.DE = None  # distance tables: goblins' map, elves' map
         self.stall = {}           # elf index -> ticks in a row it only dodged
         self.elf_progress = {}    # elf -> [carry signature, last progress tick, committed house]
+        self.elf_motion = {}      # observed arrivals, standing time and target progress
+        self.elf_routes = {}      # short detours retained until their rejoin node
+        self.elf_detours = {}     # extra ticks spent since the carrying list changed
         self.scale = None         # ticks per step on this map, measured on the first move
         self.gamma = 0.97
         # what the goblins learn by watching
         self.prev_elves = None    # last tick's elves, by index
         self.prev_score = 0
+        self.watch_tick = -1
+        self.elf_headings = {}
+        self.heading_spatial = len({w for row in self.graph.values() for w in row.values()}) > 3
         self.expect = []          # (goblin, elf): catches ordered last tick
         self.fruitless = {}       # elf -> catches in a row that took nothing
         self.empty = set()        # elves that carry nothing
@@ -759,6 +772,7 @@ class Bot:
         self.DG = Rows(self.adjG, Apsp(self.n, self.adjG))
         self.blocked = None
         self.adjE = self.DE = None
+        self._clear_route_state()
 
     def _set_blocked(self, roads):
         """The roadblocks are known: build the map the Elves walk on."""
@@ -771,6 +785,16 @@ class Bot:
             self.DE = Rows(self.adjE, Apsp(self.n, self.adjE))
         else:
             self.adjE, self.DE = self.adjG, self.DG       # the same map: one table serves both
+        self._clear_route_state()
+
+    def _clear_route_state(self):
+        """Routes and progress distances belong to the map they were planned on."""
+        self.elf_progress.clear()
+        self.elf_motion.clear()
+        self.elf_routes.clear()
+        self.elf_detours.clear()
+        self.elf_headings.clear()
+        self.scale = self.gscale = None
 
     def _loadout(self, view):
         gids = [int(g) for g in view["gift_ids"]]
@@ -831,6 +855,13 @@ class Bot:
             progress = self.elf_progress.get(idx)
             if progress is None or progress[0] != signature:
                 progress = self.elf_progress[idx] = [signature, tick, None]
+                self.elf_routes.pop(idx, None)
+                self.elf_detours[idx] = 0
+                self.elf_motion[idx] = {
+                    "tick": None, "node": None, "standing": tick, "history": [],
+                    "goal": None, "best": INF, "advanced": tick, "initial_distance": None,
+                }
+            self._elf_observe_motion(idx, unit, tick)
             if node is None or not legal or not gifts:
                 moves.append(None)
                 continue
@@ -839,9 +870,79 @@ class Bot:
                 moves.append(self._elf_step(unit["idx"], node, legal, dests, threats, tick))
             else:
                 committed = progress[2]
+                route = self.elf_routes.get(idx)
+                if route and route["target"] in dests:
+                    cached = self._elf_cached_route(idx, node, legal, dests,
+                                                    [(n, busy) for n, busy, _ in threats], threats, tick)
+                    if cached is not None:
+                        moves.append(cached)
+                        continue
+                    committed = route["target"]
                 moves.append(self._elf_simple(node, legal,
                                               [committed] if committed in dests else dests))
         return moves
+
+    def _elf_observe_motion(self, idx, unit, tick):
+        """Track observed standing, arrivals and progress, including time on roads.
+
+        An unchanged carrying list is not itself a stall. A long useful journey may
+        make progress for many ticks before a gift arrives. Keep a bounded arrival
+        history for detecting cycles, and a best distance to the current route goal.
+        """
+        motion = self.elf_motion[idx]
+        previous_tick = motion["tick"]
+        if previous_tick is not None and tick <= previous_tick:
+            return
+        node, road = unit["node"], unit.get("transit")
+        if previous_tick is not None and tick > previous_tick + 1:
+            motion["history"].clear()  # unknown intervening moves do not establish a cycle
+        if node is None:
+            motion["standing"] = None
+        elif node != motion["node"] or motion["standing"] is None:
+            motion["standing"] = tick
+            history = motion["history"]
+            history.append(node)
+            if len(history) > 32:
+                del history[0]
+        motion["node"] = node
+        motion["tick"] = tick
+        target = motion["goal"]
+        if target is not None:
+            row = self.DE[target]
+            distance = row[node] if node is not None else \
+                (road["weight"] - road["progress"] + row[road["to"]] if road else INF)
+            if distance < motion["best"]:
+                motion["best"] = distance
+                motion["advanced"] = tick
+
+    def _elf_note_target(self, idx, target, pos, tick):
+        """Observe a route goal without resetting a continuing journey's clock."""
+        motion = self.elf_motion[idx]
+        if motion["goal"] != target:
+            distance = self.DE[target][pos]
+            motion["goal"] = target
+            motion["best"] = distance
+            motion["advanced"] = tick
+            if motion["initial_distance"] is None:
+                motion["initial_distance"] = distance
+
+    def _elf_stagnant(self, idx, nearest, tick):
+        """Recovery is for waiting, cycles or a journey that stopped advancing."""
+        motion, scale = self.elf_motion[idx], self.scale
+        idle = max(0, tick - self.elf_progress[idx][1])
+        threshold = max(RECOVERY_STEPS * scale, 3 * nearest)
+        standing = motion["standing"]
+        if standing is not None and tick - standing >= threshold:
+            return True
+        history = motion["history"]
+        if idle >= threshold and any(len(history) >= 2 * p and history[-p:] == history[-2*p:-p]
+                                     for p in range(2, 9)):
+            return True
+        if motion["goal"] is not None and tick - motion["advanced"] >= 2 * threshold:
+            return True
+        initial = motion["initial_distance"]
+        initial = nearest if initial is None else initial
+        return idle >= max(RECOVERY_WANDER_STEPS * scale, 6 * initial)
 
     def _elf_simple(self, pos, legal, dests):
         """Before the tables are ready: one step toward the nearest house."""
@@ -886,8 +987,10 @@ class Bot:
         here = DG[pos]
         gob = []
         sure = 0
-        for node, busy, _ in threats:
-            if busy + here[node] <= 1:
+        for node, busy, road in threats:
+            distance = here[node]
+            if (distance == 0 and (busy == 0 or (road is not None and busy <= 1))) \
+                    or (distance > 0 and busy + distance <= 1):
                 gob.append((pos, destroy + 1))
                 sure += 1
             else:
@@ -895,19 +998,17 @@ class Bot:
         dests = dests[sure:]
         if not dests:
             return None
-        # A pessimistic route estimate must not leave gifts idle for the entire night.
-        # Measure progress by actual deliveries/catches, including time spent walking.
-        # Once recovery starts, keep one house until the carrying list changes: changing
-        # targets every tick was also producing long cycles in the recorded games.
+        # Recover from actual stagnation, not merely a long journey without a delivery.
+        # Once recovery starts, retain its destination until the carrying list changes.
         stall = self.stall.get(idx, 0)
         progress = self.elf_progress[idx]
         nearest = min(DE[d][pos] for d in dests)
-        idle = max(0, tick - progress[1])
-        if progress[2] in dests or idle >= max(RECOVERY_STEPS * scale, 3 * nearest) \
+        if progress[2] in dests or self._elf_stagnant(idx, nearest, tick) \
                 or self.t_max - tick <= nearest + 2 * scale:
             if progress[2] not in dests:
                 progress[2] = min(dests, key=lambda d: (DE[d][pos], d))
-            return self._elf_commit(pos, legal, progress[2], gob, threats)
+            self._elf_note_target(idx, progress[2], pos, tick)
+            return self._elf_commit(pos, legal, progress[2], gob, threats, idx=idx, tick=tick)
         # a catch costs less when we have dodged for long, or when the night is almost over
         cost = LAMBDA * max(0.25, 1.0 - stall / (STALL_STEPS * scale)) \
             * min(1.0, max(0.0, (self.t_max - tick) / (ENDGAME_STEPS * scale)))
@@ -921,6 +1022,9 @@ class Bot:
             worth.append(worth[-1] + (HARD_VALUE if entry > hard else 1.0))
         self.loss = worth                                   # loss[k]: value of the first k gifts
         self.place = {d: i for i, d in enumerate(dests)}    # place in the carry order
+        cached = self._elf_cached_route(idx, pos, legal, dests, gob, threats, tick)
+        if cached is not None:
+            return cached
 
         dist_here = {d: DE[d][pos] for d in dests}
         order = sorted(dests, key=lambda d: (dist_here[d], d))
@@ -941,13 +1045,14 @@ class Bot:
                 roads = [v for v in legal if ticks[v] + to_first[v] == dist_here[first]]
                 if roads and all(v in head_on for v in roads):
                     met = 1.0                               # every shortest road meets a goblin
-            value = self._chain(pos, first, dests, gob, tick, cost, met)
+            value = self._chain(pos, first, dests, gob, tick, cost, met, threats)
             if value > best_value:
                 best_value, target = value, first
 
         # The step.  If the plan is worth its risks: along a shortest road to its first
         # house, by the least watched one.  Otherwise: whatever keeps us out of reach.
         to_target = DE[target]
+        self._elf_note_target(idx, target, pos, tick)
         base = to_target[pos]
         go = best_value > 0.0
         self.stall[idx] = 0 if go else stall + 1
@@ -967,23 +1072,144 @@ class Bot:
                 best_score, best_move = score, v
         if go and best_move is None:                         # no shortest road is open: any way closer
             best_move = min(legal, key=lambda v: (ticks[v] + to_target[v], v))
+        if go and best_move is not None:
+            best_move = self._elf_route_move(idx, pos, legal, target, gob, threats, tick, best_move)
         return best_move
 
-    def _elf_commit(self, pos, legal, target, gob, threats):
-        """Make measurable progress to one house, choosing the safest shortest step.
+    def _elf_commit(self, pos, legal, target, gob, threats, idx=None, tick=0):
+        """Keep one house and make progress, with bounded safe escape prefixes.
 
-        Every step decreases remaining walking time, so recovery cannot wait or loop.
+        An escape prefix rejoins closer to the house; other steps follow shortest roads.
         If already at an undelivered house, leave and return: delivery requires arrival.
         """
         row, ticks = self.DE[target], self.ticks[pos]
         best = min(ticks[v] + row[v] for v in legal)
         choices = [v for v in legal if ticks[v] + row[v] == best]
         head_on = {road[0] for _, _, road in threats if road is not None and road[1] == pos}
-        return min(choices, key=lambda v: (
+        first = min(choices, key=lambda v: (
             catch_risk(self.DG[v], gob, ticks[v], ticks[v] > 1) + (v in head_on),
             self._exit_risk(v, gob, ticks[v]), v))
+        if idx is not None:
+            cached = self._elf_cached_route(idx, pos, legal, [target], gob, threats, tick)
+            if cached is not None:
+                return cached
+            return self._elf_route_move(idx, pos, legal, target, gob, threats, tick, first, recovery=True)
+        return first
 
-    def _chain(self, pos, first, dests, gob, tick, cost, met=0.0):
+    def _elf_cached_route(self, idx, pos, legal, dests, gob, threats, tick):
+        """Continue a short planned route; invalid observations discard the plan."""
+        route = self.elf_routes.get(idx)
+        if route is None:
+            return None
+        nodes = route["nodes"]
+        if route["target"] not in dests or tick > route["expires"] or pos not in nodes:
+            self.elf_routes.pop(idx, None)
+            return None
+        del nodes[:nodes.index(pos)]
+        if len(nodes) < 2 or nodes[1] not in legal:
+            self.elf_routes.pop(idx, None)
+            return None
+        nxt = nodes[1]
+        risk, _ = self._elf_walk_risk(pos, nxt, 0, gob, threats)
+        # A changed enemy position can invalidate the saved escape. Preserve a
+        # safe plan, but do not walk into a newly certain catch merely to keep it.
+        if risk >= 1.0 and any(self._elf_walk_risk(pos, v, 0, gob, threats)[0] + 0.5 < risk
+                               for v in legal):
+            self.elf_routes.pop(idx, None)
+            return None
+        self._elf_note_target(idx, route["target"], pos, tick)
+        return nxt
+
+    def _elf_walk_risk(self, frm, to, elapsed, gob, threats):
+        """Roll one edge forward, including departure, arrival and road catches.
+
+        Busy times are relative to the current observation. A caught goblin is
+        busy at its catching node, or finishes its road before destroying.
+        """
+        w = self.ticks[frm][to]
+        arrival = elapsed + w
+        state, risk = list(gob), 0.0
+        start_row, end_row = self.DG[frm], self.DG[to]
+        for i, (node, busy) in enumerate(gob):
+            original_node, left, road = threats[i]
+            free_road = road is not None and (node, busy) == (original_node, left)
+            if road == (to, frm) and elapsed < left and free_road:
+                risk += 1.0
+                state[i] = (frm, left + self.destroy_ticks)
+            elif ((start_row[node] == 0 and busy <= elapsed + int(free_road)) or
+                  (start_row[node] > 0 and busy + start_row[node] <= elapsed + 1)):
+                risk += 1.0
+                state[i] = (frm, elapsed + 1 + self.destroy_ticks)
+            else:
+                distance = end_row[node]
+                late = busy + distance - arrival
+                if (distance == 0 and busy < arrival + int(free_road)) or (distance > 0 and late <= 0):
+                    risk += 1.0 if distance == 0 or w > 1 or late < 0 else P_SAME
+                    state[i] = (to, arrival + self.destroy_ticks)
+        return risk, state
+
+    def _elf_route_move(self, idx, pos, legal, target, gob, threats, tick, first, recovery=False):
+        """Try a bounded, cycle-free escape that rejoins closer to the same house.
+
+        The whole prefix must beat the direct step's risk and travel cost. Extra
+        walking is charged once and bounded until the carrying list changes.
+        """
+        if not recovery and not ROUTE_UNCERTAIN and not any(
+                road == (first, pos) for _, _, road in threats):
+            return first  # Preserve healthy routes under merely possible future catches.
+        scale = self.scale or 1.0
+        allowance = ROUTE_EXTRA * scale - self.elf_detours.get(idx, 0.0)
+        deadline = self.started + TICK_BUDGET
+        if allowance <= 0 or time.perf_counter() >= deadline:
+            return first
+        row = self.DE[target]
+        base = row[pos]
+        if base <= 0 or base >= INF:
+            return first
+        direct_risk, direct_state = self._elf_walk_risk(pos, first, 0, gob, threats)
+        if direct_risk < 0.5:
+            return first
+        price = DETOUR_STEPS * scale
+        direct = direct_risk + EXIT_WEIGHT * self._exit_risk(first, direct_state, self.ticks[pos][first])
+        best_cost, best = direct - ROUTE_MIN_GAIN, None
+        # A fixed expansion cap and deadline keep dense spatial maps within the
+        # tick budget. Positive weights and a simple prefix prevent route cycles.
+        heap = [(0.0, 0, 0, (pos,), gob, 0.0)]
+        serial = 0
+        expanded = 0
+        while heap and expanded < 96 and time.perf_counter() < deadline:
+            _, elapsed, _, path, state, prior_risk = heapq.heappop(heap)
+            expanded += 1
+            node = path[-1]
+            for v, w in self.adjE[node]:
+                if time.perf_counter() >= deadline:
+                    break
+                if v in path or (node == pos and v not in legal):
+                    continue
+                when = elapsed + w
+                extra = when + row[v] - base
+                if extra > allowance or tick + when + row[v] > self.t_max:
+                    continue
+                step_risk, after = self._elf_walk_risk(node, v, elapsed, state, threats)
+                accumulated = prior_risk + step_risk
+                new_path = path + (v,)
+                cost = accumulated + extra / price
+                if row[v] < base and new_path[1] != first and extra > 0:
+                    cost += EXIT_WEIGHT * self._exit_risk(v, after, when)
+                    if cost < best_cost:
+                        best_cost, best = cost, (new_path, extra, when)
+                elif len(new_path) <= ROUTE_HOPS and cost < direct:
+                    serial += 1
+                    heapq.heappush(heap, (cost, when, serial, new_path, after, accumulated))
+        if best is None:
+            return first
+        nodes, extra, elapsed = best
+        self.elf_detours[idx] = self.elf_detours.get(idx, 0.0) + extra
+        self.elf_routes[idx] = {"target": target, "nodes": list(nodes),
+                                "expires": tick + elapsed + max(2, int(2 * scale))}
+        return nodes[1]
+
+    def _chain(self, pos, first, dests, gob, tick, cost, met=0.0, threats=None):
         """Value of delivering along a nearest-first route that starts with `first`.
 
         A delivery after t ticks counts gamma ** t.  Every goblin that could be at a house
@@ -1006,9 +1232,13 @@ class Bot:
                 break
             from_target = DG[target]
             for i, (node, busy) in enumerate(state):
+                free_road = threats is not None and threats[i][2] is not None \
+                    and (node, busy) == threats[i][:2]
+                if from_target[node] == 0 and busy >= ticks + int(free_road):
+                    continue                         # still destroying on the arrival tick
                 x = busy + from_target[node] - ticks
                 if x <= 1:
-                    if x < 0:
+                    if x < 0 or (free_road and from_target[node] == 0):
                         risk += 1.0
                         state[i] = (target, ticks + destroy)
                     elif x == 0:
@@ -1078,10 +1308,72 @@ class Bot:
                 any(g.get("status") == "carried" for g in obs.get("gifts") or []):
             self.empty.clear()                              # somebody still carries: we were wrong
             self.fruitless.clear()
+        self._watch_headings(elves, obs["tick"], score, consecutive)
         self.prev_elves = elves
         self.prev_score = score
         self.watch_tick = obs["tick"]
         self.expect = []
+
+    def _watch_headings(self, elves, tick, score, consecutive):
+        """Keep the latest public direction, dropping ambiguous or stale history.
+
+        A visible road is usable even after missed observations. A node-to-node
+        move is inferred only across one observed tick and an existing road.
+        """
+        headings = self.elf_headings
+        if not self.heading_spatial:
+            headings.clear()
+            return
+        if self.gscale is None:
+            self.gscale = self._goblin_scale()
+        ttl = HEADING_TTL_STEPS * self.gscale
+        if not consecutive:
+            headings.clear()
+        for i in list(headings):
+            if i not in elves or tick - headings[i][3] > ttl:
+                del headings[i]
+        for i, elf in elves.items():
+            old = self.prev_elves.get(i) if self.prev_elves else None
+            road = elf.get("transit")
+            arrived = old is not None and elf["node"] is not None \
+                and elf["node"] != old["node"]
+            if score > self.prev_score and arrived:
+                headings.pop(i, None)                      # delivery attribution may be ambiguous
+                continue
+            if road is not None:
+                fresh = (road["frm"], road["to"], road["weight"], tick)
+            elif consecutive and arrived:
+                prior_road = old.get("transit")
+                if prior_road is not None and prior_road["to"] == elf["node"]:
+                    fresh = (prior_road["frm"], prior_road["to"], prior_road["weight"], tick)
+                elif old["node"] is not None and elf["node"] in self.ticks[old["node"]]:
+                    fresh = (old["node"], elf["node"], self.ticks[old["node"]][elf["node"]], tick)
+                else:
+                    headings.pop(i, None)
+                    continue
+            else:
+                continue
+            previous = headings.get(i)
+            if previous is not None and previous[0] == fresh[1] and previous[1] == fresh[0]:
+                headings.pop(i, None)                      # a reversal may be a feint
+            else:
+                headings[i] = fresh
+
+    def _heading_weights(self, idx, nodes, worth, tick):
+        """Favor shortest continuations of a recent road, preserving total coverage."""
+        heading = self.elf_headings.get(idx)
+        if not self.heading_spatial or heading is None or HEADING_FORWARD == 1.0:
+            return worth
+        if tick - heading[3] > HEADING_TTL_STEPS * self.gscale:
+            self.elf_headings.pop(idx, None)
+            return worth
+        frm, to, weight, _ = heading
+        before, after = self.DE[frm], self.DE[to]
+        biased = [value * (HEADING_FORWARD if before[node] == weight + after[node] else 1.0)
+                  for node, value in zip(nodes, worth)]
+        total = sum(biased)
+        ratio = sum(worth) / total if total else 1.0
+        return [value * ratio for value in biased]
 
     def _hop(self, x, legal, row):
         """The neighbour on a shortest way to the node whose distance row is `row`."""
@@ -1271,6 +1563,7 @@ class Bot:
             weight = [1.0] * min(COVER_NEAR, len(ranked)) + [float(stride)] * len(far[stride // 2::stride])
             due = [r + from_elf[v] + 1 for v in nodes]      # be there by then
             worth = [wt / (2.0 + (r + from_elf[v]) / scale) ** COVER_POWER for v, wt in zip(nodes, weight)]
+            worth = self._heading_weights(eidx, nodes, worth, obs["tick"])
             cover = [0.0] * len(nodes)
             for node, wait in busy:
                 row = DG[node]

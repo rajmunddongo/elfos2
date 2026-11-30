@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import io
 import unittest
 
@@ -200,6 +201,101 @@ class GoblinHalfTest(unittest.TestCase):
             mine += play_half(spec, GreedyBot(), botmod.Bot())["delivered"]
             chase += play_half(spec, GreedyBot(), GreedyBot())["delivered"]
         self.assertLess(mine, chase)
+
+
+class GoblinHeadingTest(unittest.TestCase):
+    def setUp(self):
+        edges = [(i, i + 1, 1 + i % 4) for i in range(13)]
+        spec = make_spec(edges, {0: 8, 1: 13}, elf_starts=[3], goblin_starts=[11])
+        self.h, self.bot = goblin_side(spec, {"0": [0, 1]}, [3], [11])
+        self.obs = self.h.obs_for("goblin")
+        self.bot._ensure_maps(self.obs)
+        self.bot._watch(self.obs)
+        self.assertTrue(self.bot.heading_spatial)
+
+    def observe(self, tick, node=None, road=None, score=0):
+        obs = copy.deepcopy(self.obs)
+        obs["tick"] = tick
+        obs["score"] = score
+        obs["elves"][0].update(node=node, transit=road)
+        self.bot._watch(obs)
+
+    def arrive_at_four(self):
+        for progress in range(1, 4):
+            self.observe(progress, road={"frm": 3, "to": 4, "weight": 4, "progress": progress})
+        self.observe(4, node=4)
+
+    def test_visible_road_updates_direction_even_after_skipped_observations(self):
+        self.observe(1, road={"frm": 3, "to": 4, "weight": 4, "progress": 1})
+        self.observe(8, road={"frm": 6, "to": 7, "weight": 3, "progress": 1})
+        self.assertEqual(self.bot.elf_headings[0], (6, 7, 3, 8))
+
+    def test_skipped_node_observations_drop_ambiguous_history(self):
+        self.arrive_at_four()
+        self.observe(12, node=10)                # unseen intervening roads cannot be inferred
+        self.assertEqual(self.bot.elf_headings, {})
+
+    def test_consecutive_node_jump_without_an_edge_does_not_create_a_heading(self):
+        self.arrive_at_four()
+        self.observe(5, node=9)
+        self.assertEqual(self.bot.elf_headings, {})
+
+    def test_arrival_retains_heading_but_standing_expires_it(self):
+        self.arrive_at_four()
+        self.assertEqual(self.bot.elf_headings[0], (3, 4, 4, 4))
+        ttl = int(botmod.HEADING_TTL_STEPS * self.bot.gscale)
+        for tick in range(5, 5 + ttl):
+            self.observe(tick, node=4)
+        self.assertIn(0, self.bot.elf_headings)
+        self.observe(5 + ttl, node=4)
+        self.assertEqual(self.bot.elf_headings, {})
+
+    def test_turn_replaces_old_direction_and_delivery_clears_it(self):
+        self.arrive_at_four()
+        self.observe(5, node=5)                  # a one-tick road without a delivery
+        self.assertEqual(self.bot.elf_headings[0], (4, 5, 1, 5))
+        self.observe(6, road={"frm": 5, "to": 6, "weight": 2, "progress": 1})
+        self.observe(7, node=6)
+        for progress in range(1, 3):
+            self.observe(7 + progress, road={"frm": 6, "to": 7, "weight": 3, "progress": progress})
+        self.observe(10, node=7)
+        for progress in range(1, 4):
+            self.observe(10 + progress, road={"frm": 7, "to": 8, "weight": 4, "progress": progress})
+        self.observe(14, node=8, score=1)        # its gift arrived, so the old direction is consumed
+        self.assertEqual(self.bot.elf_headings, {})
+
+    def test_reversal_clears_the_old_prior_until_the_new_direction_persists(self):
+        self.arrive_at_four()
+        self.observe(5, road={"frm": 4, "to": 3, "weight": 4, "progress": 1})
+        self.assertEqual(self.bot.elf_headings, {})
+        self.observe(6, road={"frm": 4, "to": 3, "weight": 4, "progress": 2})
+        self.assertEqual(self.bot.elf_headings[0], (4, 3, 4, 6))
+
+    def test_heading_biases_forward_houses_without_increasing_total_coverage(self):
+        self.arrive_at_four()
+        nodes, worth = [2, 8], [2.0, 2.0]
+        weighted = self.bot._heading_weights(0, nodes, worth, 4)
+        self.assertGreater(weighted[1], weighted[0])
+        self.assertAlmostEqual(sum(weighted), sum(worth))
+        self.assertEqual(worth, [2.0, 2.0])
+
+    def test_grid_graphs_keep_original_coverage_and_do_not_track_direction(self):
+        spec = make_spec(grid(4, 4), {0: 15}, elf_starts=[0], goblin_starts=[10])
+        h, b = goblin_side(spec, {"0": [0]}, [0], [10])
+        moves(b, h)
+        step(h, [1], [None])
+        moves(b, h)
+        self.assertFalse(b.heading_spatial)
+        self.assertEqual(b.elf_headings, {})
+        b.elf_headings[0] = (0, 1, 1, h.tick)
+        worth = [1.0, 2.0]
+        self.assertEqual(b._heading_weights(0, [3, 15], worth, h.tick), worth)
+
+    def test_reinitializing_a_bot_clears_direction_state(self):
+        self.arrive_at_four()
+        self.bot.handle({"type": "init", "static": self.h.static_for("goblin")})
+        self.assertEqual(self.bot.elf_headings, {})
+        self.assertEqual(self.bot.watch_tick, -1)
 
 
 if __name__ == "__main__":
