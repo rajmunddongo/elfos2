@@ -78,6 +78,22 @@ class ApspTest(unittest.TestCase):
     def test_a_single_node(self):
         self.assertEqual([list(r) for r in finish(Apsp(1, [[]]))], [[0]])
 
+    def test_no_call_overruns_its_deadline_by_much_even_when_it_finishes(self):
+        # found by the timing test: unpacking the finished table in one go cost a whole move
+        from helpers import init_graph
+        from sim.mapgen import generate_map
+        spec = generate_map(0, n_nodes=1500)
+        adj = build_adj(spec.n_nodes, init_graph(spec), set(), spec.slow_ticks)
+        apsp = Apsp(spec.n_nodes, adj)
+        worst = 0.0
+        done = False
+        while not done:
+            t0 = time.perf_counter()
+            done = apsp.run(t0 + 0.005)
+            worst = max(worst, time.perf_counter() - t0 - 0.005)
+        self.assertLess(worst, 0.03)
+        self.assertEqual(list(apsp.rows[5]), dial_row(adj, 5))
+
     def test_rows_is_none_until_finished_and_run_can_be_resumed(self):
         graph = random_graph(99)
         n = len(graph)

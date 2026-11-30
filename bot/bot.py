@@ -124,6 +124,7 @@ class Apsp:
         self.t = 0
         self.idle = 0
         self.left = n * n - n                 # pairs not reached yet
+        self.part = None                      # rows unpacked so far, once the search is over
 
     def run(self, deadline):
         """Work until `deadline` (a time.perf_counter() value).  True once `rows` is ready."""
@@ -170,17 +171,22 @@ class Apsp:
             else:
                 ring[t % m] = None
                 self.idle += 1
-        self._finish()
-        return True
+        return self._unpack(deadline)
 
-    def _finish(self):
+    def _unpack(self, deadline):
+        """Turn the planes into one array('H') row per node.  Also stops at the deadline."""
         from array import array
         n = self.n
-        to_bytes = bytes.maketrans(b"01", b"\x00\x01")
-        rows = []
-        for v in range(n):
+        if self.part is None:
+            self.part = []
+            self.to_bytes = bytes.maketrans(b"01", b"\x00\x01")
+        rows, to_bytes, planes, clock = self.part, self.to_bytes, self.planes, time.perf_counter
+        while len(rows) < n:
+            if not len(rows) & 7 and clock() >= deadline:
+                return False
+            v = len(rows)
             low = high = 0
-            for j, plane in enumerate(self.planes):
+            for j, plane in enumerate(planes):
                 mask = plane[v]
                 if mask:
                     # one byte per source, 1 where this bit of the distance is set
@@ -196,16 +202,15 @@ class Apsp:
             row.frombytes(bytes(raw))
             if sys.byteorder != "little":
                 row.byteswap()
+            missing = self.full ^ self.reached[v]           # sources that never got here
+            while missing:
+                bit = missing & -missing
+                row[bit.bit_length() - 1] = INF
+                missing ^= bit
             rows.append(row)
-        if self.left > 0:                     # some pairs are not connected at all
-            for v in range(n):
-                seen = self.reached[v]
-                row = rows[v]
-                for s in range(n):
-                    if not (seen >> s) & 1:
-                        row[s] = INF
         self.rows = rows
-        self.ring = self.planes = self.reached = self.by_weight = self.active = None
+        self.ring = self.planes = self.reached = self.by_weight = self.active = self.part = None
+        return True
 
 
 class Rows:
@@ -1170,6 +1175,8 @@ class Bot:
 
 # --------------------------------------------------------------------------- main loop
 def main():
+    import gc
+    gc.disable()                 # nothing here builds reference cycles; no collector pauses mid-move
     bot = Bot()
     fd = sys.stdin.fileno()
     out = sys.stdout
