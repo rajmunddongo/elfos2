@@ -765,7 +765,7 @@ class Bot:
     def _loadout(self, view):
         gids = [int(g) for g in view["gift_ids"]]
         self._set_slow([])                                  # we place no slow tiles: the real map
-        self.DG.work(self.started + DRAFT_BUDGET - 1.0)
+        self.DG.work(self.started + 1.5)                    # leave room to plan without the table
         plan = plan_loadout(int(view["n_elves"]), {g: self.gift_dests[g] for g in gids}, self.DG)
         return {str(e): gifts for e, gifts in plan.items()}
 
