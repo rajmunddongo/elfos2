@@ -22,11 +22,11 @@
 
 ## Review Focus
 
-1. **Optional fields missing** (`n_slow_tiles`, `slow_ticks`, `slow_tiles`, `roadblocks` absent): the bot still answers every message legally. Test in Task 6.
-2. **Every unit mid-road** (empty `legal_targets`): the action lists `null` for each and echoes the tick. Test in Task 6.
-3. **An elf carrying nothing** (decoy, or all its gifts gone): the elf policy returns a legal move, no exception. Test in Task 10.
-4. **Unreachable nodes in a distance table** (isolated tiles): no overflow or crash in the tables or in start and roadblock selection. Tests in Tasks 7 and 8.
-5. **Overrun or exception inside a decision:** the bot still answers with legal moves, and a backlog of stale `obs` lines is answered without thinking. Tests in Tasks 6 and 12.
+1. **Optional fields missing** (`n_slow_tiles`, `slow_ticks`, `slow_tiles`, `roadblocks` absent): the bot still answers every message legally. Test in Task 5.
+2. **Every unit mid-road** (empty `legal_targets`): the action lists `null` for each and echoes the tick. Test in Task 5.
+3. **An elf carrying nothing** (decoy, or all its gifts gone): the elf policy returns a legal move, no exception. Test in Task 9.
+4. **Unreachable nodes in a distance table** (isolated tiles): no overflow or crash in the tables or in start and roadblock selection. Tests in Tasks 6 and 7.
+5. **Overrun or exception inside a decision:** the bot still answers with legal moves, and a backlog of stale `obs` lines is answered without thinking. Tests in Tasks 5 and 11.
 
 ---
 
