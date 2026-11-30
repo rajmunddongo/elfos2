@@ -200,3 +200,175 @@ class Half:
             return False
         self.elf_starts = starts
         return True
+
+    # ------------------------------------------------------------------ ticks
+    def _ensure_units(self) -> None:
+        if self._units_ready:
+            return
+        self._units_ready = True
+        s = self.spec
+        self.elves = [{"node": v, "transit": None} for v in self.elf_starts]
+        self.goblins = [{"node": v, "transit": None, "destroy_timer": 0, "dwell": 0, "gift": None}
+                        for v in self.goblin_starts]
+        self.status = {g: "carried" for g in s.gift_dests}
+        self.owner = {g: e for e, gifts in self.carrying.items() for g in gifts}
+        self.score = 0
+        self._nbrs = {u: sorted(nb) for u, nb in s.graph.items()}
+        self._open = {u: [v for v in nb if ((u, v) if u < v else (v, u)) not in self._blocked]
+                      for u, nb in self._nbrs.items()}
+        self._check_done()
+
+    def _check_done(self) -> None:
+        if self.tick >= self.spec.t_max or \
+                not any(st in ("carried", "destroying") for st in self.status.values()):
+            self.done = True
+
+    def obs_for(self, side: str) -> dict:
+        self._ensure_units()
+        is_elf = side == "elf"
+        elves = []
+        for i, e in enumerate(self.elves):
+            row = {"idx": i, "node": e["node"],
+                   "transit": dict(e["transit"]) if e["transit"] else None}
+            if is_elf:
+                row["carry_count"] = len(self.carrying[i])
+            elves.append(row)
+        goblins = [{"idx": j, "node": g["node"],
+                    "transit": dict(g["transit"]) if g["transit"] else None,
+                    "destroy_timer": g["destroy_timer"], "dwell": g["dwell"]}
+                   for j, g in enumerate(self.goblins)]
+        gifts = []
+        for gid in sorted(self.status):
+            row = {"gid": gid, "status": self.status[gid]}
+            if is_elf:
+                row["dest"] = self.spec.gift_dests[gid]
+                row["owner"] = self.owner[gid]
+            gifts.append(row)
+        units = self.elves if is_elf else self.goblins
+        legal = self._open if is_elf else self._nbrs
+        my = [{"idx": i, "node": u["node"],
+               "transit": dict(u["transit"]) if u["transit"] else None,
+               "legal_targets": list(legal[u["node"]]) if u["node"] is not None else []}
+              for i, u in enumerate(units)]
+        obs = {"tick": self.tick, "score": self.score,
+               "roadblocks": [list(r) for r in self.roadblocks],
+               "elves": elves, "goblins": goblins, "gifts": gifts, "my": my,
+               "slow_tiles": list(self.slow_tiles)}
+        if is_elf:
+            obs["carrying"] = self._carrying_view()
+        return obs
+
+    @staticmethod
+    def parse_moves(action, n_units: int):
+        """One entry per unit, each a whole number or None; otherwise None (everyone stays)."""
+        if not isinstance(action, dict):
+            return None
+        moves = action.get("moves")
+        if not isinstance(moves, list) or len(moves) != n_units:
+            return None
+        out = []
+        for m in moves:
+            if m is None:
+                out.append(None)
+                continue
+            v = as_int(m)
+            if v is None:
+                return None
+            out.append(v)
+        return out
+
+    def _depart(self, unit: dict, to: int) -> None:
+        frm = unit["node"]
+        unit["transit"] = {"frm": frm, "to": to, "progress": 0, "weight": self.weight(frm, to)}
+        unit["node"] = None
+
+    def step(self, elf_action, goblin_action) -> None:
+        self._ensure_units()
+        if self.done:
+            return
+        s = self.spec
+        em = self.parse_moves(elf_action, s.n_elves)
+        gm = self.parse_moves(goblin_action, s.n_goblins)
+        e_start = [e["node"] for e in self.elves]
+        g_start = [g["node"] for g in self.goblins]
+        g_busy = [g["destroy_timer"] > 0 for g in self.goblins]
+
+        # 1. units standing on a node move or stay
+        for i, e in enumerate(self.elves):
+            if e["node"] is not None and em is not None and em[i] in self._open[e["node"]]:
+                self._depart(e, em[i])
+        for j, g in enumerate(self.goblins):
+            if g["node"] is None or g_busy[j]:
+                continue
+            to = gm[j] if gm is not None else None
+            if to not in self._nbrs[g["node"]]:
+                to = None
+                if g["dwell"] >= s.goblin_max_dwell and self._nbrs[g["node"]]:
+                    to = self._nbrs[g["node"]][0]      # moved on: lowest-numbered neighbour
+            if to is None:
+                g["dwell"] += 1
+            else:
+                self._depart(g, to)
+                g["dwell"] = 0
+
+        # 2. everyone on a road walks one tick
+        e_road = [None] * s.n_elves
+        g_road = [None] * s.n_goblins
+        for units, roads in ((self.elves, e_road), (self.goblins, g_road)):
+            for k, u in enumerate(units):
+                t = u["transit"]
+                if t is None:
+                    continue
+                t["progress"] += 1
+                roads[k] = (t["frm"], t["to"], t["weight"], t["progress"])
+                if t["progress"] >= t["weight"]:
+                    u["node"] = t["to"]
+                    u["transit"] = None
+
+        # 3. catches: goblins in index order, one catch each
+        e_nodes = [{e_start[i], self.elves[i]["node"]} - {None} for i in range(s.n_elves)]
+        for j, g in enumerate(self.goblins):
+            if g_busy[j]:
+                continue
+            g_nodes = {g_start[j], g["node"]} - {None}
+            for i in range(s.n_elves):
+                hit = bool(g_nodes & e_nodes[i])
+                if not hit and e_road[i] is not None and g_road[j] is not None:
+                    ef, et, w, pe = e_road[i]
+                    gf, gt, _, pg = g_road[j]
+                    hit = ef == gt and et == gf and pe + pg in (w, w + 1)
+                if hit and self.carrying[i]:
+                    gid = self.carrying[i].pop(0)
+                    self.status[gid] = "destroying"
+                    g["gift"] = gid
+                    g["destroy_timer"] = s.destroy_ticks
+                    break
+
+        # 4. deliveries, for elves that arrived this tick
+        for i, e in enumerate(self.elves):
+            if e_road[i] is not None and e["node"] is not None:
+                for gid in list(self.carrying[i]):
+                    if s.gift_dests[gid] == e["node"]:
+                        self.carrying[i].remove(gid)
+                        self.status[gid] = "delivered"
+                        self.score += 1
+
+        # 5. destroy timers run on ticks the goblin began busy and on a node
+        for j, g in enumerate(self.goblins):
+            if g_busy[j] and g_start[j] is not None:
+                g["destroy_timer"] -= 1
+                if g["destroy_timer"] == 0:
+                    self.status[g["gift"]] = "destroyed"
+                    g["gift"] = None
+
+        self.tick += 1
+        self._check_done()
+
+    def result(self, forfeit=None) -> dict:
+        self._ensure_units()
+        destroyed = sum(1 for st in self.status.values() if st == "destroyed")
+        score = self.score
+        if forfeit == "goblin":
+            score = self.spec.n_gifts - destroyed
+        return {"score": score, "delivered": self.score, "destroyed": destroyed,
+                "ticks": self.tick, "n_gifts": self.spec.n_gifts, "forfeit": forfeit}
