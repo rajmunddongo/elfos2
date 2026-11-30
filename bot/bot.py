@@ -519,6 +519,58 @@ def choose_elf_starts(n, carrying, gift_dests, DE, DG, goblin_starts, forbidden,
     return starts
 
 
+# --------------------------------------------------------------------------- reading the goblins
+LAMBDA = 0.6             # what one expected catch costs, in gifts
+HALF_LIFE = 10.0         # a gift this many steps away is worth half a gift in hand
+CHAIN_LEN = 5            # houses looked ahead along one route
+SEEDS_NEAR = 4           # routes are tried from the nearest houses ...
+SEEDS_SAFE = 4           # ... and from the nearest houses no goblin can reach in time
+P_SAME = 0.9             # chance of a catch by a goblin that can arrive the tick we do
+P_LATE = 0.5             # ... and by one that can arrive the tick after
+EXIT_WEIGHT = 0.6        # how much the risk of the way out of a house counts
+DETOUR_STEPS = 3.0       # steps of detour worth paying to avoid one expected catch
+STALL_STEPS = 15.0       # after this many steps of dodging, any trade is taken
+ENDGAME_STEPS = 50.0     # this close to the end an undelivered gift is lost anyway
+# A "step" is the map's own unit of time: the usual walk between neighbouring houses.
+
+
+def goblin_threats(goblins, destroy_ticks):
+    """Per goblin: (node it acts from, ticks until it can act, road it walks as (frm, to) or None).
+
+    A goblin destroying a gift is busy for its timer.  One on a road acts from the road's
+    end once it arrives; if it is free it also catches whoever walks that road toward it.
+    """
+    out = []
+    for g in goblins:
+        timer = g.get("destroy_timer") or 0
+        road = g.get("transit")
+        if road:
+            left = road["weight"] - road["progress"]
+            if timer > 0:
+                out.append((road["to"], left + timer, None))
+            else:
+                out.append((road["to"], left, (road["frm"], road["to"])))
+        else:
+            out.append((g["node"], timer, None))
+    return out
+
+
+def catch_risk(D_row, gob, ticks, sure=False):
+    """Expected catches at a node we stand on after `ticks` ticks.  D_row: distances from it.
+
+    A goblin that needs a ticks to get there catches us for certain when a < ticks, very
+    likely when a == ticks, perhaps when a == ticks + 1, and cannot when it needs longer.
+    With `sure` every goblin that can make it counts as a catch: that is the case when we
+    stand still, or commit to a long road and the goblins see where it ends.
+    """
+    risk = 0.0
+    for node, busy in gob:
+        x = busy + D_row[node] - ticks
+        if x <= 1:
+            risk += 1.0 if (x < 0 or sure) else (P_SAME if x == 0 else P_LATE)
+    return risk
+
+
 # --------------------------------------------------------------------------- fallbacks
 def fallback_moves(obs):
     """The starter kit's move: the first legal target, or stay."""
@@ -634,6 +686,23 @@ class Bot:
         self.blocked = None       # roadblocks, once known
         self.adjG = self.adjE = None
         self.DG = self.DE = None  # distance tables: goblins' map, elves' map
+        self.stall = {}           # elf index -> ticks in a row it only dodged
+        self.scale = None         # ticks per step on this map, measured on the first move
+        self.gamma = 0.97
+
+    def _ensure_maps(self, obs):
+        """Maps from what the obs reports, in case a draft step was missed or overruled."""
+        tiles = obs.get("slow_tiles")
+        if tiles is not None or self.DG is None:
+            self._set_slow(tiles if tiles is not None else (self.slow or ()))
+        roads = obs.get("roadblocks")
+        if roads is not None or self.DE is None:
+            self._set_blocked(roads if roads is not None else (self.blocked or ()))
+        # spare time early in the half goes to distance tables that are not finished yet
+        if not self.DG.complete:
+            self.DG.work(self.started + 0.5 * TICK_BUDGET)
+        elif not self.DE.complete:
+            self.DE.work(self.started + 0.5 * TICK_BUDGET)
 
     def _set_slow(self, tiles):
         """The slow tiles are known: build the map everyone walks on."""
@@ -642,6 +711,7 @@ class Bot:
             return
         self.slow = slow
         self.adjG = build_adj(self.n, self.graph, slow, self.slow_ticks)
+        self.ticks = [dict(row) for row in self.adjG]      # ticks[u][v]: length of road u-v
         self.DG = Rows(self.adjG, Apsp(self.n, self.adjG))
         self.blocked = None
         self.adjE = self.DE = None
@@ -701,9 +771,183 @@ class Bot:
             raise ValueError("one start per elf expected")
         return starts
 
-    # ---- every tick
+    # ---- every tick: elves
     def _elf_moves(self, obs):
-        return fallback_moves(obs)
+        self._ensure_maps(obs)
+        threats = goblin_threats(obs["goblins"], self.destroy_ticks)
+        carrying = obs.get("carrying") or {}
+        tick = obs["tick"]
+        full = self.DG.complete and self.DE.complete
+        moves = []
+        for unit in obs["my"]:
+            node, legal = unit["node"], unit["legal_targets"]
+            gifts = carrying.get(str(unit["idx"])) or []
+            if node is None or not legal or not gifts:
+                moves.append(None)
+                continue
+            dests = [self.gift_dests[int(g)] for g in gifts]        # in carry order
+            if full:
+                moves.append(self._elf_step(unit["idx"], node, legal, dests, threats, tick))
+            else:
+                moves.append(self._elf_simple(node, legal, dests))
+        return moves
+
+    def _elf_simple(self, pos, legal, dests):
+        """Before the tables are ready: one step toward the nearest house."""
+        row = self.DE[pos]
+        target = min(dests, key=lambda d: (row[d], d))
+        to_target = self.DE[target]
+        ticks = self.ticks[pos]
+        return min(legal, key=lambda v: (ticks[v] + to_target[v], v))
+
+    def _time_scale(self):
+        """Ticks in one "step": a short walk between neighbouring houses on this map."""
+        dests = sorted(set(self.gift_dests.values()))
+        if len(dests) < 2:
+            return 1.0
+        near = []
+        for d in dests[:120]:
+            row = self.DE[d]
+            near.append(min(row[o] for o in dests if o != d))
+        near.sort()
+        return float(max(1, min(near[len(near) // 4], 64)))
+
+    def _exit_risk(self, node, gob, ticks):
+        """The least risk of leaving `node` (or waiting there) once we stand on it."""
+        DG = self.DG
+        best = catch_risk(DG[node], gob, ticks + 1, True)
+        for v, w in self.adjE[node]:
+            if best <= 0.0:
+                break
+            risk = catch_risk(DG[v], gob, ticks + w, w > 1)
+            if risk < best:
+                best = risk
+        return best
+
+    def _elf_step(self, idx, pos, legal, dests, threats, tick):
+        DE, DG, destroy = self.DE, self.DG, self.destroy_ticks
+        if self.scale is None:
+            self.scale = self._time_scale()
+            self.gamma = 0.5 ** (1.0 / (HALF_LIFE * self.scale))
+        scale = self.scale
+        # Goblins that can stand on our node this very tick catch us whatever we do: count
+        # them as busy from now on, and the gifts they take as gone.
+        here = DG[pos]
+        gob = []
+        sure = 0
+        for node, busy, _ in threats:
+            if busy + here[node] <= 1:
+                gob.append((pos, destroy + 1))
+                sure += 1
+            else:
+                gob.append((node, busy))
+        dests = dests[sure:]
+        if not dests:
+            return None
+        # a catch costs less when we have dodged for long, or when the night is almost over
+        stall = self.stall.get(idx, 0)
+        cost = LAMBDA * max(0.25, 1.0 - stall / (STALL_STEPS * scale)) \
+            * min(1.0, max(0.0, (self.t_max - tick) / (ENDGAME_STEPS * scale)))
+
+        dist_here = {d: DE[d][pos] for d in dests}
+        order = sorted(dests, key=lambda d: (dist_here[d], d))
+        seeds = order[:SEEDS_NEAR]
+        for d in order[SEEDS_NEAR:SEEDS_NEAR + 20]:
+            if len(seeds) >= SEEDS_NEAR + SEEDS_SAFE:
+                break
+            if catch_risk(DG[d], gob, dist_here[d]) == 0.0:
+                seeds.append(d)
+        ticks = self.ticks[pos]
+        # roads a free goblin is walking toward us: stepping onto one is a certain catch
+        head_on = {road[0] for _, _, road in threats if road is not None and road[1] == pos}
+        best_value, target = -1e9, order[0]
+        for first in seeds:
+            met = 0.0
+            if head_on:
+                to_first = DE[first]
+                roads = [v for v in legal if ticks[v] + to_first[v] == dist_here[first]]
+                if roads and all(v in head_on for v in roads):
+                    met = 1.0                               # every shortest road meets a goblin
+            value = self._chain(pos, first, dests, gob, tick, cost, met)
+            if value > best_value:
+                best_value, target = value, first
+
+        # The step.  If the plan is worth its risks: along a shortest road to its first
+        # house, by the least watched one.  Otherwise: whatever keeps us out of reach.
+        to_target = DE[target]
+        base = to_target[pos]
+        go = best_value > 0.0
+        self.stall[idx] = 0 if go else stall + 1
+        detour = DETOUR_STEPS * scale                       # ticks one catch is worth
+        best_move, best_score = None, -1e9
+        if not go:
+            best_score = -catch_risk(here, gob, 1, True) - EXIT_WEIGHT * self._exit_risk(pos, gob, 1) \
+                - 1.0 / detour
+        for v in legal:
+            w = ticks[v]
+            lost = (w + to_target[v]) - base               # 0 on a shortest road
+            if go and lost > 0:
+                continue
+            risk = catch_risk(DG[v], gob, w, w > 1) + (1.0 if v in head_on else 0.0)
+            score = -risk - EXIT_WEIGHT * self._exit_risk(v, gob, w) - lost / detour
+            if score > best_score:
+                best_score, best_move = score, v
+        if go and best_move is None:                         # no shortest road is open: any way closer
+            best_move = min(legal, key=lambda v: (ticks[v] + to_target[v], v))
+        return best_move
+
+    def _chain(self, pos, first, dests, gob, tick, cost, met=0.0):
+        """Value of delivering along a nearest-first route that starts with `first`.
+
+        A delivery after t ticks counts gamma ** t.  Every goblin that could be at a house
+        when we get there costs `cost` times its chance of a catch, and a goblin that
+        catches is then busy there for destroy_ticks.  A route may stop after any house;
+        stopping costs the risk of getting away from there.  Returns the best such value.
+        """
+        DE, DG, destroy, t_left = self.DE, self.DG, self.destroy_ticks, self.t_max - tick
+        gamma = self.gamma
+        state = list(gob)
+        left = set(dests)
+        ticks, cur, target = 0, pos, first
+        gained, risk = 0.0, met                             # met: catches on the way out
+        best = -1e9
+        for _ in range(CHAIN_LEN):
+            step = DE[target][cur]
+            ticks += step
+            if step >= INF or ticks > t_left:
+                break
+            from_target = DG[target]
+            for i, (node, busy) in enumerate(state):
+                x = busy + from_target[node] - ticks
+                if x <= 1:
+                    if x < 0:
+                        risk += 1.0
+                        state[i] = (target, ticks + destroy)
+                    elif x == 0:
+                        risk += P_SAME
+                        state[i] = (target, ticks + destroy)
+                    else:
+                        risk += P_LATE
+            if risk >= len(left):                           # nothing would be left to deliver
+                break
+            gained += gamma ** ticks
+            left.discard(target)
+            value = gained - cost * (risk + (EXIT_WEIGHT * self._exit_risk(target, state, ticks) if left else 0.0))
+            if value > best:
+                best = value
+            if not left:
+                break
+            cur = target
+            # next house: the nearest, unless one of the three nearest is out of every goblin's reach
+            near = heapq.nsmallest(3, left, key=lambda d: (DE[d][cur], d))
+            target = near[0]
+            for d in near:
+                if catch_risk(DG[d], state, ticks + DE[d][cur]) == 0.0:
+                    target = d
+                    break
+        return best
+
+    # ---- every tick: goblins
 
     def _goblin_moves(self, obs):
         return fallback_moves(obs)
