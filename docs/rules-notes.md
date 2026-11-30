@@ -1,9 +1,12 @@
 # Rules as implemented in `sim/engine.py`
 
-The local simulator is a re-implementation from the site's rules and protocol pages. The
-site's own engine (the player kit) was not available when it was written. The 2026-11-30
-review also checks the supplied official game replays. The bot itself depends only on
-what each `obs` reports.
+The local simulator was originally written from the rules and protocol pages.
+It has now been checked against the supplied official player kit's `game/engine.py`
+and corrected to match its catch phases, locations, random ordering, default
+loadout and deliveries. A differential audit of 37,305 version-5 replay
+transitions found zero differences when both engines used the same catch order.
+The official kit remains the authority for strength and deadline measurements;
+`tools/bench_official.py` runs it without modifying the kit.
 
 ## Readings that follow the text directly
 
@@ -23,30 +26,39 @@ what each `obs` reports.
   `weight + 1` after the tick's walking.
 - Walking the same way on a road never catches.
 - A catch takes `carrying[0]`. The elf keeps moving.
-- A node catch leaves the goblin at the catching node and cancels a departure from it.
+- A node catch leaves the goblin at the lowest-numbered shared node and cancels a departure from it.
   For example, in official replay `g006104`, an elf arrives at node 40 at tick 25 while
   a goblin chooses the 12-tick road 40→39. The goblin remains at 40 with timer 3, then
   timer 2 at tick 26. Swapping a 1-tick road leaves the goblin at its arrival node.
-- Catches are resolved before deliveries. A delivery happens only on the tick the elf
-  arrives at the destination.
+- All node catches are resolved before all road catches. A one-tick opposite
+  swap belongs to the road phase, so another elf's node contact may consume
+  the goblin first. Each goblin takes at most one gift across both phases.
+- Catches are resolved before deliveries. A gift is delivered whenever its
+  owning elf occupies its destination after catches, including when stationary.
+  Gifts at an owning elf's default start are delivered during setup. Legal
+  chosen starts cannot be any gift destination.
 - A goblin whose `dwell` has reached `goblin_max_dwell` is moved to its lowest-numbered
   neighbour if it stays or names an illegal node. So it may stand still for
   `goblin_max_dwell` ticks in a row.
 
-## Readings where the text leaves room
+## Details confirmed by the official code
 
-| Point | What the simulator does | If the site differs |
-|---|---|---|
-| Destroy timer | Set to `destroy_ticks` on the catch tick. It counts down on each later tick the goblin begins on a node. After a node catch at tick T the `obs` shows 3, 2, 1 at T+1..T+3 and the goblin acts again at T+4. | The bot reads `destroy_timer` each tick, so an off-by-one only shifts its estimates by a tick. |
-| Catch on a road | The goblin keeps walking to the road's end with its timer frozen, then the timer runs. | Same as above. |
-| Dwell while destroying | Reset to zero on a catch, then left unchanged while busy. Official replay `g006201` at ticks 685..694 shows a fresh three-tick allowance after destroying. | The bot reads `dwell` from `obs`. |
-| Several goblins on one elf | Goblins catch in a fixed seeded shuffle, one gift each. | The site's exact seed and collision ordering are not available in replay exports. Same number of gifts lost; which goblin holds a gift can differ. |
-| One goblin, several elves on its node | It catches the lowest-numbered elf that carries something. | Rare. |
-| Empty-handed elf | The goblin takes nothing, is not busy, and may still catch another elf that tick. | Rare. |
-| Default starts | Random nodes (elves never on a destination). | The site's "map's own start nodes" are unknown. Only matters against bots that keep the defaults. |
-| Default loadout | Each gift goes to a random elf, lists in id order. | Matches the text. |
-| Roadblocks "connect the whole map" | Rejected if the number of connected parts grows. | Same on connected maps. |
-| Map shapes | Drawn as the rules table describes, but not the site's generator. Walled grids keep the largest open part and renumber it. Spatial road weights grow with length, the longest 5% at `max_weight`. | Tuning numbers may shift on the real maps. |
+| Point | Official behavior |
+|---|---|
+| Destroy timer | Set to `destroy_ticks` on a catch. It counts down on subsequent ticks begun destroying on a node. A timer-one goblin is inert for the entire tick. |
+| Catch on a road | The goblin walks to the road's end with its timer frozen, then destroys while stationary. |
+| Dwell while destroying | Reset on a catch and when destruction finishes. |
+| Catch order | Both catch phases use a shuffle from `Random(seed ^ 0x51ED2701)`, independent of loadout. |
+| One goblin, several elves | The node phase checks elves by index before the road phase. An empty elf consumes no catch. |
+| Default loadout | Gift IDs are shuffled using `Random((seed << 1) ^ 0x9E3779B1)`, distributed round-robin, then sorted within each elf. |
+| Shared start and arrival | The goblin destroys at `min(shared)`. Thus 28→29 catches at 28, while 46→16 catches at 16. |
+| Roadblocks | The official draft requires the whole elf graph to stay connected. The local simulator also accepts initially disconnected hand-built test graphs when no new component is created. |
+
+The local `sim/mapgen.py` and `sim/play.py` remain independent implementations
+of map generation and the subprocess harness. New-map strength comparisons
+and site-deadline checks use the player kit's own generator and runner.
+Practice exports omit the original seed; step comparisons must synchronize
+catch order rather than claim to recreate its unknown original shuffle.
 
 ## Timing convention used by the bot
 

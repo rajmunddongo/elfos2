@@ -2,6 +2,8 @@
 
 Historical verification for `a9be948` follows. Its official version-4 results
 and the subsequent direction-bias correction are in [game-review-v4.md](game-review-v4.md).
+The latest verification using the actual player kit is in
+[official-kit-results.md](official-kit-results.md).
 
 Baseline: committed version 3, `9d3b2ba`. Candidate: the working tree bot after
 spatial heading coverage, movement-aware recovery and short escape planning.

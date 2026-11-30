@@ -22,6 +22,7 @@ nothing else.
 | `sim/replay.py` | Imports official replay maps and reconstructs protocol observations. |
 | `tools/bench.py` | Plays games between two bots over many maps. |
 | `tools/bench_replays.py` | Compares bots locally on identical map shapes from official exports. |
+| `tools/bench_official.py` | Compares bots with the official player kit's engine, maps and subprocess deadlines. |
 | `tools/tune.py` | Compares settings of the bot, one role at a time. |
 | `tools/analyze_games.py` | Reports results, unfinished gifts, waits and cycles from downloaded replays. |
 | `tools/make_zip.py` | Builds the upload. |
@@ -31,12 +32,14 @@ nothing else.
 | `docs/game-review.md` | Findings from the PDFs and 72 official game logs, fixes and validation. |
 | `docs/game-review-v3.md` | Version-3 official results and the experiments behind the next changes. |
 | `docs/game-review-v4.md` | Version-4 regression, direction-bias correction and dashboard discrepancy. |
+| `docs/official-kit-results.md` | Version-5 results, official engine parity and tested endgame improvement. |
 | `docs/implementation-results.md` | Current implementation, regression checks, timings and comparisons. |
 | `docs/decisions.md` | Every call made while building, and what it costs if it was wrong. |
 | `docs/superpowers/` | The design and the implementation plan. |
 
-The simulator was written from the rules pages because the site's player kit was not at
-hand. If you have the player kit, test with it too: it is the real engine.
+The simulator was written from the rules pages and has now been corrected
+against the official player kit. Use `tools/bench_official.py` with the kit
+for strength and deadline checks on the site's actual maps and engine.
 
 ## Try it
 
@@ -48,6 +51,7 @@ python tools/bench.py mine greedy --seeds 0-23       # full games, both halves
 python tools/tune.py mine mine:LAMBDA=0.8 --seeds 0-11   # try a setting
 python tools/analyze_games.py /path/to/sleigh-and-seek-games
 python tools/bench_replays.py /path/to/sleigh-and-seek-games old_bot.py mine --role both
+python3 -B tools/bench_official.py old_bot.py bot/bot.py --kit /path/to/sleigh-and-seek-player-kit --seeds random:12 --output logs/official.json
 ```
 
 Bot names: `mine` (`bot/bot.py`), `greedy`, `starter`, `random`, or a path to any `.py` bot.
@@ -71,6 +75,8 @@ is a lookup.
   their destination through the planned moves, and rejoin closer to that destination.
   Normal routing uses them for committed head-on threats; recovery can use them to
   escape unsafe roads. Extra travel is bounded until a gift is delivered or caught.
+- With two to six gifts left, it can repair a route that would miss the night
+  deadline by choosing a feasible complete tour, valued with the same catch model.
 - It places no slow tiles.
 
 **Goblins**

@@ -44,7 +44,8 @@ class Half:
     def __init__(self, spec: MapSpec):
         self.spec = spec
         self.n = spec.n_nodes
-        self.rng = random.Random(spec.seed * 1000003 + 17)
+        # The site's catch order is independent of loadout and all draft choices.
+        self.rng = random.Random(spec.seed ^ 0x51ED2701)
         self.dests = set(spec.gift_dests.values())
         self.carrying = self._default_loadout()
         self.slow_tiles: list = []
@@ -91,10 +92,10 @@ class Half:
 
     # ------------------------------------------------------------------ draft
     def _default_loadout(self) -> dict:
-        out = {e: [] for e in range(self.spec.n_elves)}
-        for gid in sorted(self.spec.gift_dests):
-            out[self.rng.randrange(self.spec.n_elves)].append(gid)
-        return out
+        rng = random.Random((self.spec.seed << 1) ^ 0x9E3779B1)
+        order = sorted(self.spec.gift_dests)
+        rng.shuffle(order)
+        return {e: sorted(order[e::self.spec.n_elves]) for e in range(self.spec.n_elves)}
 
     def loadout_view(self) -> dict:
         return {"gift_ids": sorted(self.spec.gift_dests), "n_elves": self.spec.n_elves}
@@ -218,7 +219,19 @@ class Half:
                       for u, nb in self._nbrs.items()}
         self._catch_order = list(range(s.n_goblins))
         self.rng.shuffle(self._catch_order)
-        self._check_done()
+        self._deliver_on_nodes()
+        # The authoritative setup leaves done=False; even an all-delivered
+        # initial loadout gets its end check after the first tick.
+
+    def _deliver_on_nodes(self) -> None:
+        """The site delivers owned gifts on occupied nodes, including at setup."""
+        for i, e in enumerate(self.elves):
+            if e["node"] is not None:
+                for gid in list(self.carrying[i]):
+                    if self.spec.gift_dests[gid] == e["node"]:
+                        self.carrying[i].remove(gid)
+                        self.status[gid] = "delivered"
+                        self.score += 1
 
     def _check_done(self) -> None:
         if self.tick >= self.spec.t_max or \
@@ -327,8 +340,9 @@ class Half:
                     u["node"] = t["to"]
                     u["transit"] = None
 
-        # 3. catches: goblins in a fixed seeded order, one catch each
+        # 3. All node catches precede all road catches, each in seeded order.
         e_nodes = [{e_start[i], self.elves[i]["node"]} - {None} for i in range(s.n_elves)]
+        caught = set()
         for j in self._catch_order:
             g = self.goblins[j]
             if g_busy[j]:
@@ -336,35 +350,44 @@ class Half:
             g_nodes = {g_start[j], g["node"]} - {None}
             for i in range(s.n_elves):
                 common = g_nodes & e_nodes[i]
-                hit = bool(common)
-                if not hit and e_road[i] is not None and g_road[j] is not None:
-                    ef, et, w, pe = e_road[i]
-                    gf, gt, _, pg = g_road[j]
-                    hit = ef == gt and et == gf and pe + pg in (w, w + 1)
-                if hit and self.carrying[i]:
+                if not common:
+                    continue
+                # Opposite one-tick swaps occupy both endpoints but are road
+                # catches; the goblin may first catch another elf on a node.
+                if (g_start[j] is not None and self.elves[i]["node"] == g_start[j]
+                        and e_start[i] is not None and g["node"] == e_start[i]
+                        and g_start[j] != g["node"]):
+                    continue
+                if self.carrying[i]:
                     gid = self.carrying[i].pop(0)
                     self.status[gid] = "destroying"
                     g["gift"] = gid
                     g["destroy_timer"] = s.destroy_ticks
                     g["dwell"] = 0
-                    if common:
-                        # A node catch is resolved at that node, even if the
-                        # goblin chose to leave it this tick. Official replays
-                        # cancel that departure and start destroying here.
-                        if ((g_start[j] is not None and g_start[j] == e_start[i])
-                                or g["node"] not in common):
-                            g["node"] = g_start[j]
-                        g["transit"] = None
+                    g["node"] = min(common)
+                    g["transit"] = None
+                    caught.add(j)
                     break
 
-        # 4. deliveries, for elves that arrived this tick
-        for i, e in enumerate(self.elves):
-            if e_road[i] is not None and e["node"] is not None:
-                for gid in list(self.carrying[i]):
-                    if s.gift_dests[gid] == e["node"]:
-                        self.carrying[i].remove(gid)
-                        self.status[gid] = "delivered"
-                        self.score += 1
+        for j in self._catch_order:
+            if g_busy[j] or j in caught or g_road[j] is None:
+                continue
+            g = self.goblins[j]
+            gf, gt, _, pg = g_road[j]
+            for i, road in enumerate(e_road):
+                if road is None or not self.carrying[i]:
+                    continue
+                ef, et, w, pe = road
+                if ef == gt and et == gf and pe + pg in (w, w + 1):
+                    gid = self.carrying[i].pop(0)
+                    self.status[gid] = "destroying"
+                    g["gift"] = gid
+                    g["destroy_timer"] = s.destroy_ticks
+                    g["dwell"] = 0
+                    break
+
+        # 4. deliveries on occupied nodes, after all catches
+        self._deliver_on_nodes()
 
         # 5. destroy timers run on ticks the goblin began busy and on a node
         for j, g in enumerate(self.goblins):
@@ -373,6 +396,7 @@ class Half:
                 if g["destroy_timer"] == 0:
                     self.status[g["gift"]] = "destroyed"
                     g["gift"] = None
+                    g["dwell"] = 0
 
         self.tick += 1
         self._check_done()

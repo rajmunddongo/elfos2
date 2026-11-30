@@ -11,6 +11,7 @@ Layout of this file:
   4. main: the stdin/stdout loop
 """
 import heapq
+import itertools
 import json
 import os
 import random
@@ -1049,6 +1050,12 @@ class Bot:
             if value > best_value:
                 best_value, target = value, first
 
+        timed = self._elf_timed_tour(pos, dests, gob, threats, tick, cost, target)
+        if timed is not None:
+            # Waiting cannot rescue a tour already running out of time. Catch
+            # valuation selects the trade; ordinary movement still checks risk.
+            best_value, target = max(1e-9, timed[0]), timed[1]
+
         # The step.  If the plan is worth its risks: along a shortest road to its first
         # house, by the least watched one.  Otherwise: whatever keeps us out of reach.
         to_target = DE[target]
@@ -1209,8 +1216,60 @@ class Bot:
                                 "expires": tick + elapsed + max(2, int(2 * scale))}
         return nodes[1]
 
-    def _chain(self, pos, first, dests, gob, tick, cost, met=0.0, threats=None):
-        """Value of delivering along a nearest-first route that starts with `first`.
+    def _elf_timed_tour(self, pos, dests, gob, threats, tick, cost, planned_target):
+        """Repair an imminent deadline miss with a risk-valued small full tour.
+
+        Leave normal routing alone when its nearest continuation fits. Search
+        at most 720 permutations, and stop at the existing move deadline.
+        """
+        if not 2 <= len(dests) <= 6 or len(set(dests)) != len(dests):
+            return None
+        deadline = self.started + TICK_BUDGET
+        left = self.t_max - tick
+        distances = {d: self.DE[d] for d in dests}
+        current, remaining, greedy_time = pos, set(dests), 0
+        while remaining:
+            nxt = planned_target if len(remaining) == len(dests) else min(
+                remaining, key=lambda d: (distances[d][current], d))
+            greedy_time += distances[nxt][current]
+            remaining.remove(nxt)
+            current = nxt
+        if greedy_time <= left:
+            return None
+        tours = []
+        shortest = INF
+        for i, tour in enumerate(itertools.permutations(dests)):
+            if i % 16 == 0 and time.perf_counter() >= deadline:
+                return None
+            total, cur = 0, pos
+            for d in tour:
+                total += distances[d][cur]
+                cur = d
+            shortest = min(shortest, total)
+            if total <= left:
+                tours.append((total, tour))
+        if not tours or left > 1.5 * shortest:
+            return None
+        tours.sort()
+        best = None
+        head_on = {r[0] for _, _, r in threats if r and r[1] == pos}
+        for total, tour in tours:
+            if time.perf_counter() >= deadline:
+                break
+            target = tour[0]
+            roads = [v for v, w in self.adjE[pos]
+                     if w + distances[target][v] == distances[target][pos]]
+            met = 1.0 if roads and all(v in head_on for v in roads) else 0.0
+            value = self._chain(pos, target, dests, gob, tick, cost, met, threats, tour=tour)
+            if best is None or (value, -total, -target) > best[0]:
+                best = ((value, -total, -target), value, target)
+        return (best[1], best[2]) if best is not None else None
+
+    def _chain(self, pos, first, dests, gob, tick, cost, met=0.0, threats=None, tour=None):
+        """Value of delivering along a route that starts with `first`.
+
+        Ordinary routes choose nearby safe houses; a supplied timed tour fixes
+        the destination order and evaluates every house in that tour.
 
         A delivery after t ticks counts gamma ** t.  Every goblin that could be at a house
         when we get there costs `cost` times its chance of a catch, and a goblin that
@@ -1225,7 +1284,7 @@ class Bot:
         gained, risk = 0.0, met                             # met: catches on the way out
         best = -1e9
         loss, place, done = self.loss, self.place, []
-        for _ in range(CHAIN_LEN):
+        for hop in range(len(tour) if tour is not None else CHAIN_LEN):
             step = DE[target][cur]
             ticks += step
             if step >= INF or ticks > t_left:
@@ -1262,6 +1321,9 @@ class Bot:
             if not left:
                 break
             cur = target
+            if tour is not None:
+                target = tour[hop + 1]
+                continue
             # next house: the nearest, unless one of the three nearest is out of every goblin's reach
             near = heapq.nsmallest(3, left, key=lambda d: (DE[d][cur], d))
             target = near[0]

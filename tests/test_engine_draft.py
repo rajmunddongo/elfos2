@@ -32,6 +32,17 @@ class StaticTest(unittest.TestCase):
 
 
 class LoadoutTest(unittest.TestCase):
+    def test_default_loadout_is_seeded_balanced_and_sorted(self):
+        spec = make_spec(path(9), {i: i + 1 for i in range(7)}, n_elves=3,
+                         elf_starts=[0] * 3, goblin_starts=[8])
+        h = Half(spec)
+        # Authoritative default_loadout for seed 1, seven gifts and three elves.
+        expected = {0: [1, 3, 4], 1: [0, 6], 2: [2, 5]}
+        self.assertEqual(h.carrying, expected)
+        self.assertFalse(h.apply_loadout(None))
+        self.assertEqual(h.carrying, expected)
+        self.assertEqual(Half(spec).carrying, expected)
+
     def test_view_lists_gifts_and_elves(self):
         self.assertEqual(two_elf_half().loadout_view(), {"gift_ids": [0, 1, 2, 3], "n_elves": 2})
 

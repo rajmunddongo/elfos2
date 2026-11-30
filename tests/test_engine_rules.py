@@ -150,12 +150,57 @@ class CatchingTest(unittest.TestCase):
 
     def test_co_located_units_moving_together_are_caught_at_the_start(self):
         # g006155 tick 55: both sides choose 28->29, but the catches
-        # happened at their shared starting node, so goblins remain at 28.
+        # use the minimum shared node, so goblins remain at 28.
         h = start(self.spec(elf_starts=[2], goblin_starts=[2]), {"0": [0, 1]})
         act(h, [3], [3])
         self.assertEqual(elf(h)["node"], 3)
         self.assertEqual((gob(h)["node"], gob(h)["destroy_timer"]), (2, 3))
         self.assertEqual(h.obs_for("elf")["carrying"], {"0": [1]})
+
+    def test_co_located_units_moving_together_can_catch_at_the_arrival(self):
+        # Official g019587 tick 361: both move 46->16; min(shared) is 16.
+        h = start(self.spec(elf_starts=[3], goblin_starts=[3]), {"0": [0, 1]})
+        act(h, [2], [2])
+        self.assertEqual((gob(h)["node"], gob(h)["destroy_timer"]), (2, 3))
+        self.assertIsNone(gob(h)["transit"])
+        self.assertEqual(h.obs_for("elf")["carrying"], {"0": [1]})
+
+    def test_all_node_catches_precede_road_catches(self):
+        spec = make_spec([(0, 1, 3), (1, 2, 1)], {0: 1, 1: 2}, n_goblins=2,
+                         elf_starts=[0], goblin_starts=[1, 0], t_max=60)
+        h = start(spec, {"0": [0, 1]})
+        h.obs_for("elf")
+        h._catch_order = [0, 1]
+        h.goblins[0].update(node=None, transit={"frm": 1, "to": 0, "progress": 1, "weight": 3})
+        act(h, [1], [None, None])
+        # Goblin 1 gets the first gift on node 0 before goblin 0 meets the elf
+        # on the road, despite goblin 0 preceding it in the seeded order.
+        self.assertEqual([g["gift"] for g in h.goblins], [1, 0])
+        self.assertEqual(h.goblins[0]["transit"]["progress"], 2)
+        self.assertEqual(h.goblins[1]["node"], 0)
+        self.assertEqual(h.carrying[0], [])
+
+    def test_one_tick_swap_is_an_edge_catch_after_other_node_contacts(self):
+        spec = make_spec(path(4), {0: 2, 1: 0}, n_elves=2,
+                         elf_starts=[1, 1], goblin_starts=[2], t_max=60)
+        h = start(spec, {"0": [0], "1": [1]})
+        act(h, [2, None], [1])
+        # Swapping with elf 0 is deferred to the road phase. The goblin first
+        # catches elf 1 on node 1, letting elf 0 deliver at node 2.
+        self.assertEqual(h.goblins[0]["gift"], 1)
+        self.assertEqual(h.goblins[0]["node"], 1)
+        self.assertEqual(h.status, {0: "delivered", 1: "destroying"})
+        self.assertEqual(h.score, 1)
+
+    def test_seeded_catch_order_is_independent_of_loadout(self):
+        spec = make_spec(path(7), {0: 3, 1: 4, 2: 5, 3: 6}, n_goblins=4,
+                         elf_starts=[2], goblin_starts=[2] * 4, t_max=60)
+        # Official seed 1 orders goblins [1, 3, 0, 2].
+        for loadout in (None, {"0": [0, 1, 2, 3]}):
+            with self.subTest(loadout=loadout):
+                h = start(spec, loadout)
+                act(h, [None], [None] * 4)
+                self.assertEqual([g["gift"] for g in h.goblins], [2, 0, 3, 1])
 
     def test_units_arriving_from_different_roads_catch_at_the_arrival_node(self):
         spec = make_spec([(0, 2, 2), (1, 2, 2), (2, 3, 1)], {0: 3},
@@ -258,6 +303,32 @@ class CatchingTest(unittest.TestCase):
 
 
 class ScoringTest(unittest.TestCase):
+    def test_owned_gifts_at_a_default_start_deliver_during_setup(self):
+        spec = make_spec(path(5), {0: 3, 1: 4}, elf_starts=[3], goblin_starts=[0], t_max=60)
+        h = start(spec, {"0": [0, 1]})
+        obs = h.obs_for("elf")
+        self.assertEqual((obs["tick"], obs["score"], obs["carrying"]), (0, 1, {"0": [1]}))
+        self.assertEqual(h.status[0], "delivered")
+        self.assertFalse(h.done)
+
+    def test_a_restored_stationary_elf_delivers_on_its_occupied_node(self):
+        spec = make_spec(path(5), {0: 3, 1: 4}, elf_starts=[2], goblin_starts=[0], t_max=60)
+        h = start(spec, {"0": [0, 1]})
+        h.obs_for("elf")
+        h.elves[0]["node"] = 3
+        act(h, [None], [None])
+        self.assertEqual((h.score, h.carrying[0]), (1, [1]))
+        self.assertEqual(h.status[0], "delivered")
+
+    def test_all_initial_deliveries_get_the_end_check_after_one_tick(self):
+        spec = make_spec(path(3), {0: 1}, elf_starts=[1], goblin_starts=[2], t_max=60)
+        h = start(spec, {"0": [0]})
+        self.assertEqual(h.obs_for("elf")["score"], 1)
+        self.assertFalse(h.done)
+        act(h, [None], [None])
+        self.assertTrue(h.done)
+        self.assertEqual(h.result()["ticks"], 1)
+
     def test_a_gift_is_delivered_when_its_elf_arrives(self):
         spec = make_spec(path(5), {0: 3, 1: 4}, elf_starts=[2], goblin_starts=[0], t_max=60)
         h = start(spec, {"0": [0, 1]})

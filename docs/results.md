@@ -2,6 +2,8 @@
 
 The current implementation and its comparisons are in
 [implementation-results.md](implementation-results.md).
+The latest comparisons use the official player kit and are in
+[official-kit-results.md](official-kit-results.md).
 
 The later review against the PDFs and 72 official game logs, including current
 comparisons, is in [game-review.md](game-review.md). The measurements below
