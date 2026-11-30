@@ -1,8 +1,8 @@
 # Rules as implemented in `sim/engine.py`
 
 The local simulator is a re-implementation from the site's rules and protocol pages. The
-site's own engine (the player kit) was not available when it was written, so every point
-below is a reading of the text, not a copy of the code. The bot itself depends only on
+site's own engine (the player kit) was not available when it was written. The 2026-11-30
+review also checks the supplied official game replays. The bot itself depends only on
 what each `obs` reports.
 
 ## Readings that follow the text directly
@@ -23,6 +23,10 @@ what each `obs` reports.
   `weight + 1` after the tick's walking.
 - Walking the same way on a road never catches.
 - A catch takes `carrying[0]`. The elf keeps moving.
+- A node catch leaves the goblin at the catching node and cancels a departure from it.
+  For example, in official replay `g006104`, an elf arrives at node 40 at tick 25 while
+  a goblin chooses the 12-tick road 40→39. The goblin remains at 40 with timer 3, then
+  timer 2 at tick 26. Swapping a 1-tick road leaves the goblin at its arrival node.
 - Catches are resolved before deliveries. A delivery happens only on the tick the elf
   arrives at the destination.
 - A goblin whose `dwell` has reached `goblin_max_dwell` is moved to its lowest-numbered
@@ -35,9 +39,8 @@ what each `obs` reports.
 |---|---|---|
 | Destroy timer | Set to `destroy_ticks` on the catch tick. It counts down on each later tick the goblin begins on a node. After a node catch at tick T the `obs` shows 3, 2, 1 at T+1..T+3 and the goblin acts again at T+4. | The bot reads `destroy_timer` each tick, so an off-by-one only shifts its estimates by a tick. |
 | Catch on a road | The goblin keeps walking to the road's end with its timer frozen, then the timer runs. | Same as above. |
-| Node catch while the goblin itself leaves on a long road | Treated like a road catch: it destroys at the road's end. | Rare. No effect on the bot. |
-| Dwell while destroying | `dwell` is left unchanged. | The bot reads `dwell` from `obs`. |
-| Several goblins on one elf | Goblins catch in index order, one gift each. | The site uses a seeded order. Same number of gifts lost. |
+| Dwell while destroying | Reset to zero on a catch, then left unchanged while busy. Official replay `g006201` at ticks 685..694 shows a fresh three-tick allowance after destroying. | The bot reads `dwell` from `obs`. |
+| Several goblins on one elf | Goblins catch in a fixed seeded shuffle, one gift each. | The site's exact seed and collision ordering are not available in replay exports. Same number of gifts lost; which goblin holds a gift can differ. |
 | One goblin, several elves on its node | It catches the lowest-numbered elf that carries something. | Rare. |
 | Empty-handed elf | The goblin takes nothing, is not busy, and may still catch another elf that tick. | Rare. |
 | Default starts | Random nodes (elves never on a destination). | The site's "map's own start nodes" are unknown. Only matters against bots that keep the defaults. |

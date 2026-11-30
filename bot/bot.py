@@ -33,7 +33,7 @@ def as_int(x):
         return None
     if isinstance(x, int):
         return x
-    if isinstance(x, float) and x == int(x):
+    if isinstance(x, float) and x.is_integer():
         return int(x)
     return None
 
@@ -535,6 +535,7 @@ P_LATE = 0.5             # ... and by one that can arrive the tick after
 EXIT_WEIGHT = 0.3        # how much the risk of the way out of a house counts
 DETOUR_STEPS = 6.0       # steps of detour worth paying to avoid one expected catch
 STALL_STEPS = 15.0       # after this many steps of dodging, any trade is taken
+RECOVERY_STEPS = 30.0    # without a delivery/catch, commit to a house after this many steps
 ENDGAME_STEPS = 50.0     # this close to the end an undelivered gift is lost anyway
 HARD_ENTRY_STEPS = 3.0   # a house whose shortest road in is longer than this many steps is "hard"
 HARD_VALUE = 0.6         # what losing a gift for a hard house costs, next to 1.0 for any other
@@ -718,6 +719,7 @@ class Bot:
         self.adjG = self.adjE = None
         self.DG = self.DE = None  # distance tables: goblins' map, elves' map
         self.stall = {}           # elf index -> ticks in a row it only dodged
+        self.elf_progress = {}    # elf -> [carry signature, last progress tick, committed house]
         self.scale = None         # ticks per step on this map, measured on the first move
         self.gamma = 0.97
         # what the goblins learn by watching
@@ -824,6 +826,11 @@ class Bot:
         for unit in obs["my"]:
             node, legal = unit["node"], unit["legal_targets"]
             gifts = carrying.get(str(unit["idx"])) or []
+            idx = unit["idx"]
+            signature = tuple(gifts)
+            progress = self.elf_progress.get(idx)
+            if progress is None or progress[0] != signature:
+                progress = self.elf_progress[idx] = [signature, tick, None]
             if node is None or not legal or not gifts:
                 moves.append(None)
                 continue
@@ -831,7 +838,9 @@ class Bot:
             if full and time.perf_counter() - self.started < TICK_BUDGET:
                 moves.append(self._elf_step(unit["idx"], node, legal, dests, threats, tick))
             else:
-                moves.append(self._elf_simple(node, legal, dests))
+                committed = progress[2]
+                moves.append(self._elf_simple(node, legal,
+                                              [committed] if committed in dests else dests))
         return moves
 
     def _elf_simple(self, pos, legal, dests):
@@ -886,8 +895,20 @@ class Bot:
         dests = dests[sure:]
         if not dests:
             return None
-        # a catch costs less when we have dodged for long, or when the night is almost over
+        # A pessimistic route estimate must not leave gifts idle for the entire night.
+        # Measure progress by actual deliveries/catches, including time spent walking.
+        # Once recovery starts, keep one house until the carrying list changes: changing
+        # targets every tick was also producing long cycles in the recorded games.
         stall = self.stall.get(idx, 0)
+        progress = self.elf_progress[idx]
+        nearest = min(DE[d][pos] for d in dests)
+        idle = max(0, tick - progress[1])
+        if progress[2] in dests or idle >= max(RECOVERY_STEPS * scale, 3 * nearest) \
+                or self.t_max - tick <= nearest + 2 * scale:
+            if progress[2] not in dests:
+                progress[2] = min(dests, key=lambda d: (DE[d][pos], d))
+            return self._elf_commit(pos, legal, progress[2], gob, threats)
+        # a catch costs less when we have dodged for long, or when the night is almost over
         cost = LAMBDA * max(0.25, 1.0 - stall / (STALL_STEPS * scale)) \
             * min(1.0, max(0.0, (self.t_max - tick) / (ENDGAME_STEPS * scale)))
 
@@ -947,6 +968,20 @@ class Bot:
         if go and best_move is None:                         # no shortest road is open: any way closer
             best_move = min(legal, key=lambda v: (ticks[v] + to_target[v], v))
         return best_move
+
+    def _elf_commit(self, pos, legal, target, gob, threats):
+        """Make measurable progress to one house, choosing the safest shortest step.
+
+        Every step decreases remaining walking time, so recovery cannot wait or loop.
+        If already at an undelivered house, leave and return: delivery requires arrival.
+        """
+        row, ticks = self.DE[target], self.ticks[pos]
+        best = min(ticks[v] + row[v] for v in legal)
+        choices = [v for v in legal if ticks[v] + row[v] == best]
+        head_on = {road[0] for _, _, road in threats if road is not None and road[1] == pos}
+        return min(choices, key=lambda v: (
+            catch_risk(self.DG[v], gob, ticks[v], ticks[v] > 1) + (v in head_on),
+            self._exit_risk(v, gob, ticks[v]), v))
 
     def _chain(self, pos, first, dests, gob, tick, cost, met=0.0):
         """Value of delivering along a nearest-first route that starts with `first`.
@@ -1011,12 +1046,17 @@ class Bot:
         """Learn from one tick: who carries nothing, which nodes are not destinations."""
         elves = {e["idx"]: e for e in obs["elves"]}
         score = obs.get("score") or 0
+        consecutive = obs["tick"] == getattr(self, "watch_tick", -1) + 1
         if self.prev_elves is None:
+            starts = {e["node"] for e in elves.values() if e["node"] is not None}
             for i, e in elves.items():
-                self.not_dest[i] = {e["node"]} if e["node"] is not None else set()
+                # Every starting node is forbidden for every gift, regardless of owner.
+                self.not_dest[i] = set(starts) if obs["tick"] == 0 else set()
         else:
             timers = {g["idx"]: (g.get("destroy_timer") or 0) for g in obs["goblins"]}
-            for gidx, eidx in self.expect:
+            # A timer may already have expired after skipped observations. That gives
+            # no evidence that the attempted catch was empty-handed.
+            for gidx, eidx in self.expect if consecutive else ():
                 if timers.get(gidx, 0) > 0:
                     self.fruitless[eidx] = 0
                 else:                                       # it stepped onto the elf and took nothing
@@ -1029,7 +1069,7 @@ class Bot:
             if score <= self.prev_score:
                 for i in arrived:
                     self.not_dest.setdefault(i, set()).add(elves[i]["node"])
-            elif len(arrived) == 1:
+            elif consecutive and len(arrived) == 1:
                 i = arrived[0]
                 self.delivered_at.add(elves[i]["node"])
                 self.empty.discard(i)                       # it just delivered: it carries gifts
@@ -1040,6 +1080,7 @@ class Bot:
             self.fruitless.clear()
         self.prev_elves = elves
         self.prev_score = score
+        self.watch_tick = obs["tick"]
         self.expect = []
 
     def _hop(self, x, legal, row):
@@ -1085,22 +1126,28 @@ class Bot:
                     break
             if caught:
                 continue
-            # 2. an elf committed to a road: be on the node where it arrives
+            # 2. An elf committed to a road cannot turn back. At its destination we
+            # can catch it by waiting, or by walking the road toward it if the dwell
+            # limit would move us on first.
             meet = None
             for eidx, y, r, frm in targets:
                 if r > 0:
                     d = DG[y][x]
-                    if meet_plan(d, r, self.max_dwell) == "go" and (meet is None or d < meet[0]):
-                        meet = (d, y, frm)
+                    can_meet = d <= r + 1 and ((x == y and frm in legal) or
+                               meet_plan(d, r, self.max_dwell) == "go")
+                    if can_meet and (meet is None or d < meet[0]):
+                        meet = (d, y, frm, r)
             if meet is not None:
-                d, y, frm = meet
-                self.decided.append((y, d))
+                d, y, frm, r = meet
                 if x != y:
                     moves[i] = self._hop(x, legal, DG[y])
-                elif dwell < limit:
+                    self.decided.append((y, d))
+                elif dwell < self.max_dwell and r <= self.max_dwell - dwell + 1:
                     moves[i] = None                         # wait for it
+                    self.decided.append((y, r + self.destroy_ticks))
                 else:                                       # may not stand here: meet it on its road
                     moves[i] = frm if frm in legal else self._hop(x, legal, DG[y])
+                    self.decided.append((moves[i], ticks_of[x][moves[i]] + self.destroy_ticks))
                 continue
             rest.append((i, x, legal, dwell))
         if rest:

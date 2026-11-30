@@ -51,18 +51,20 @@ class MovingTest(unittest.TestCase):
         self.assertEqual(elf(h)["transit"]["weight"], 8)
 
     def test_elves_cannot_take_a_roadblocked_road_goblins_can(self):
-        spec = make_spec(square(), {0: 2}, elf_starts=[0], goblin_starts=[0], t_max=50)
-        h = start(spec, {"0": []}, roadblocks=[[0, 1]])
+        spec = make_spec(square(), {0: 2}, n_elves=2, elf_starts=[0, 3],
+                         goblin_starts=[0], t_max=50)
+        h = start(spec, {"0": [], "1": [0]}, roadblocks=[[0, 1]])
         self.assertEqual(h.obs_for("elf")["my"][0]["legal_targets"], [3])
         self.assertEqual(h.obs_for("goblin")["my"][0]["legal_targets"], [1, 3])
         self.assertEqual(h.obs_for("elf")["roadblocks"], [[0, 1]])
-        act(h, [1], [1])
+        act(h, [1, None], [1])
         self.assertEqual(elf(h)["node"], 0)     # illegal for the elf: it stays
         self.assertEqual(gob(h)["node"], 1)
 
     def test_a_malformed_action_makes_every_unit_stay(self):
         spec = make_spec(path(4), {0: 3}, elf_starts=[1], goblin_starts=[3])
-        for moves in ([2, 2], ["2"], [True], [1.5], "2", None):
+        for moves in ([2, 2], ["2"], [True], [1.5], [float("nan")],
+                      [float("inf")], "2", None):
             h = start(spec, {"0": [0]})
             h.step({"type": "action", "tick": 0, "moves": moves}, None)
             self.assertEqual(elf(h)["node"], 1, moves)
@@ -115,6 +117,23 @@ class CatchingTest(unittest.TestCase):
         h = start(self.spec(elf_starts=[2], goblin_starts=[3]), {"0": [0, 1]})
         act(h, [3], [2])
         self.assertEqual(h.obs_for("elf")["carrying"], {"0": [1]})
+        self.assertEqual(gob(h)["node"], 2)
+
+    def test_node_catch_cancels_a_goblins_departure_and_destroys_there(self):
+        # Official replay g006104 at ticks 24..26: an elf arrives at 40
+        # while a goblin tries 40->39 (12 ticks). The goblin stays at 40.
+        for departure_weight in (1, 12):
+            with self.subTest(weight=departure_weight):
+                spec = make_spec([(0, 1, 1), (1, 2, departure_weight), (2, 3, 1)],
+                                 {0: 3, 1: 2}, elf_starts=[0], goblin_starts=[1], t_max=60)
+                h = start(spec, {"0": [0, 1]})
+                act(h, [1], [2])
+                self.assertEqual(gob(h)["node"], 1)
+                self.assertIsNone(gob(h)["transit"])
+                self.assertEqual(gob(h)["destroy_timer"], 3)
+                act(h, [2], [3])
+                self.assertEqual(gob(h)["node"], 1)
+                self.assertEqual(gob(h)["destroy_timer"], 2)
 
     def test_two_ticks_apart_is_safe_while_the_elf_keeps_moving(self):
         h = start(self.spec(elf_starts=[2], goblin_starts=[0]), {"0": [0, 1]})
@@ -128,6 +147,24 @@ class CatchingTest(unittest.TestCase):
         h = start(self.spec(elf_starts=[2], goblin_starts=[2]), {"0": [0, 1]})
         act(h, [3], [1])
         self.assertEqual(h.obs_for("elf")["carrying"], {"0": [1]})
+
+    def test_co_located_units_moving_together_are_caught_at_the_start(self):
+        # g006155 tick 55: both sides choose 28->29, but the catches
+        # happened at their shared starting node, so goblins remain at 28.
+        h = start(self.spec(elf_starts=[2], goblin_starts=[2]), {"0": [0, 1]})
+        act(h, [3], [3])
+        self.assertEqual(elf(h)["node"], 3)
+        self.assertEqual((gob(h)["node"], gob(h)["destroy_timer"]), (2, 3))
+        self.assertEqual(h.obs_for("elf")["carrying"], {"0": [1]})
+
+    def test_units_arriving_from_different_roads_catch_at_the_arrival_node(self):
+        spec = make_spec([(0, 2, 2), (1, 2, 2), (2, 3, 1)], {0: 3},
+                         elf_starts=[0], goblin_starts=[1], t_max=60)
+        h = start(spec, {"0": [0]})
+        act(h, [2], [2])
+        act(h, [None], [None])
+        self.assertEqual((gob(h)["node"], gob(h)["destroy_timer"]), (2, 3))
+        self.assertIsNone(gob(h)["transit"])
 
     def test_opposite_ways_on_a_long_road_catch_and_the_goblin_walks_on_first(self):
         spec = make_spec([(0, 1, 1), (1, 2, 3), (2, 3, 1)], {0: 3, 1: 0}, elf_starts=[1],
@@ -194,6 +231,23 @@ class CatchingTest(unittest.TestCase):
         act(h, [None], [2, 2])
         self.assertEqual(h.obs_for("elf")["carrying"], {"0": [2]})
         self.assertEqual([g["destroy_timer"] for g in h.obs_for("goblin")["goblins"]], [3, 3])
+
+    def test_a_catch_resets_dwell_for_three_fresh_stays_after_destroying(self):
+        spec = make_spec([(0, 2, 3), (2, 3, 1), (3, 4, 1), (4, 5, 1)], {0: 3, 1: 5},
+                         n_elves=2, elf_starts=[0, 4], goblin_starts=[2], t_max=60)
+        h = start(spec, {"0": [0], "1": [1]})
+        act(h, [2, None], [None])
+        act(h, [None, None], [None])
+        self.assertEqual(gob(h)["dwell"], 2)
+        act(h, [None, None], [None])
+        self.assertEqual((gob(h)["dwell"], gob(h)["destroy_timer"]), (0, 3))
+        for _ in range(3):
+            act(h, [None, None], [None])
+        for expected_dwell in (1, 2, 3):
+            act(h, [None, None], [None])
+            self.assertEqual((gob(h)["node"], gob(h)["dwell"]), (2, expected_dwell))
+        act(h, [None, None], [None])
+        self.assertEqual(gob(h)["transit"]["to"], 0)
 
     def test_an_empty_handed_elf_costs_the_goblin_nothing(self):
         spec = make_spec(path(5), {0: 4}, n_elves=2, elf_starts=[2, 0], goblin_starts=[1], t_max=60)

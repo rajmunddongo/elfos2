@@ -50,10 +50,57 @@ class LegalCheck:
 
 
 class ElfMoveTest(unittest.TestCase):
+    def test_recovers_from_waiting_when_every_long_route_looks_unsafe(self):
+        # Like g006135: a safe pocket, long exits, and goblins beyond them. The old
+        # route estimate returned stay for the rest of the night despite carried gifts.
+        spec = make_spec([(0, 1, 16), (1, 2, 1), (2, 3, 1)], {0: 2, 1: 3},
+                         n_goblins=2, elf_starts=[0], goblin_starts=[2, 3], t_max=2000)
+        h, b = elf_side(spec, {"0": [0, 1]}, [0], [2, 3])
+        self.assertEqual(moves(b, h), [None])
+        obs = h.obs_for("elf")
+        obs["tick"] = 1000
+        reply = b.handle({"type": "obs", "obs": obs})
+        self.assertEqual(reply["moves"], [1])
+
+    def test_recovery_keeps_one_destination_until_carrying_changes(self):
+        spec = make_spec(grid(7, 3), {0: 6, 1: 14}, elf_starts=[10], goblin_starts=[0], t_max=2000)
+        h, b = elf_side(spec, {"0": [0, 1]}, [10], [0])
+        moves(b, h)
+        obs = h.obs_for("elf")
+        obs["tick"] = 1000
+        b.handle({"type": "obs", "obs": obs})
+        target = b.elf_progress[0][2]
+        self.assertIsNotNone(target)
+        # At a new position another house is closer; recovery still shortens its
+        # route to the committed destination rather than reversing direction.
+        obs["tick"] += 1
+        obs["my"][0]["node"] = 1 if target == 14 else 15
+        pos = obs["my"][0]["node"]
+        obs["my"][0]["legal_targets"] = [v for v, _ in b.adjE[pos]]
+        reply = b.handle({"type": "obs", "obs": obs})
+        self.assertEqual(b.elf_progress[0][2], target)
+        self.assertLess(b.DE[target][reply["moves"][0]], b.DE[target][pos])
+        obs["carrying"]["0"] = []
+        obs["tick"] += 1
+        b.handle({"type": "obs", "obs": obs})
+        self.assertIsNone(b.elf_progress[0][2])
+
     def test_walks_to_its_destination_when_nobody_is_near(self):
         spec = make_spec(path(12), {0: 9}, elf_starts=[5], goblin_starts=[0], t_max=60)
         h, b = elf_side(spec, {"0": [0]}, [5], [0])
         self.assertEqual(moves(b, h), [6])
+
+    def test_out_of_time_recovery_keeps_its_committed_destination(self):
+        spec = make_spec(path(12), {0: 1, 1: 10}, elf_starts=[5], goblin_starts=[0], t_max=2000)
+        h, b = elf_side(spec, {"0": [0, 1]}, [5], [0])
+        moves(b, h)
+        b.elf_progress[0][2] = 10
+        budget = botmod.TICK_BUDGET
+        botmod.TICK_BUDGET = 0.0
+        try:
+            self.assertEqual(moves(b, h), [6])  # nearest house is left; committed one is right
+        finally:
+            botmod.TICK_BUDGET = budget
 
     def test_takes_the_uncontested_destination_over_a_nearer_contested_one(self):
         # gift 0 at node 3 is two steps away but a goblin stands next to it; gift 1 at node 9 is free

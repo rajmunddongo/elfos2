@@ -17,7 +17,7 @@ def as_int(x):
         return None
     if isinstance(x, int):
         return x
-    if isinstance(x, float) and x == int(x):
+    if isinstance(x, float) and x.is_integer():
         return int(x)
     return None
 
@@ -216,6 +216,8 @@ class Half:
         self._nbrs = {u: sorted(nb) for u, nb in s.graph.items()}
         self._open = {u: [v for v in nb if ((u, v) if u < v else (v, u)) not in self._blocked]
                       for u, nb in self._nbrs.items()}
+        self._catch_order = list(range(s.n_goblins))
+        self.rng.shuffle(self._catch_order)
         self._check_done()
 
     def _check_done(self) -> None:
@@ -325,14 +327,16 @@ class Half:
                     u["node"] = t["to"]
                     u["transit"] = None
 
-        # 3. catches: goblins in index order, one catch each
+        # 3. catches: goblins in a fixed seeded order, one catch each
         e_nodes = [{e_start[i], self.elves[i]["node"]} - {None} for i in range(s.n_elves)]
-        for j, g in enumerate(self.goblins):
+        for j in self._catch_order:
+            g = self.goblins[j]
             if g_busy[j]:
                 continue
             g_nodes = {g_start[j], g["node"]} - {None}
             for i in range(s.n_elves):
-                hit = bool(g_nodes & e_nodes[i])
+                common = g_nodes & e_nodes[i]
+                hit = bool(common)
                 if not hit and e_road[i] is not None and g_road[j] is not None:
                     ef, et, w, pe = e_road[i]
                     gf, gt, _, pg = g_road[j]
@@ -342,6 +346,15 @@ class Half:
                     self.status[gid] = "destroying"
                     g["gift"] = gid
                     g["destroy_timer"] = s.destroy_ticks
+                    g["dwell"] = 0
+                    if common:
+                        # A node catch is resolved at that node, even if the
+                        # goblin chose to leave it this tick. Official replays
+                        # cancel that departure and start destroying here.
+                        if ((g_start[j] is not None and g_start[j] == e_start[i])
+                                or g["node"] not in common):
+                            g["node"] = g_start[j]
+                        g["transit"] = None
                     break
 
         # 4. deliveries, for elves that arrived this tick

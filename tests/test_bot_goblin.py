@@ -81,6 +81,29 @@ class GoblinMoveTest(unittest.TestCase):
         step(h, [1], [None])
         self.assertEqual(moves(b, h), [None])
 
+    def test_meets_a_long_road_elf_head_on_when_it_cannot_wait_at_the_end(self):
+        edges = [(0, 1, 12), (1, 2, 1), (0, 3, 1)]
+        spec = make_spec(edges, {0: 2, 1: 3}, elf_starts=[0], goblin_starts=[1], t_max=60)
+        h, b = goblin_side(spec, {"0": [0, 1]}, [0], [1])
+        step(h, [1], [None])                     # eleven ticks left: too long to camp
+        self.assertEqual(moves(b, h), [0])
+        step(h, [None], [0])
+        for _ in range(5):
+            step(h, [None], [None])
+        self.assertIsNone(h.obs_for("goblin")["elves"][0]["node"])
+        self.assertEqual(len(h.obs_for("elf")["carrying"]["0"]), 1)
+
+    def test_intercept_wait_uses_the_goblins_remaining_dwell_allowance(self):
+        edges = [(0, 1, 4), (1, 2, 1), (0, 3, 1)]
+        spec = make_spec(edges, {0: 2, 1: 3}, elf_starts=[0], goblin_starts=[1], t_max=60)
+        h, b = goblin_side(spec, {"0": [0, 1]}, [0], [1])
+        step(h, [1], [None])
+        obs = h.obs_for("goblin")                # elf three ticks away
+        obs["goblins"][0]["dwell"] = 2
+        self.assertEqual(ask(b, obs), [0])         # only one stay remains
+        obs["elves"][0]["transit"]["progress"] = 2
+        self.assertEqual(ask(b, obs), [None])      # two ticks away: can leave on arrival
+
     def test_made_to_move_on_it_walks_down_the_road_to_meet_the_elf(self):
         edges = [(0, 1, 4), (1, 2, 1), (0, 3, 1)]
         spec = make_spec(edges, {0: 2, 1: 3}, elf_starts=[0], goblin_starts=[1], t_max=60)
@@ -139,6 +162,24 @@ class GoblinMoveTest(unittest.TestCase):
             step(h, [None, None], out)
             seen.append(h.obs_for("goblin")["goblins"][0]["node"])
         self.assertGreater(seen[-1], 4)           # it has walked past the empty elf toward the other
+
+    def test_skipped_observations_do_not_label_a_gift_carrying_elf_empty(self):
+        spec = make_spec(path(12), {0: 0, 1: 11}, n_elves=2,
+                         elf_starts=[3, 9], goblin_starts=[2], t_max=80)
+        h, b = goblin_side(spec, {"0": [0], "1": [1]}, [3, 9], [2])
+        obs = h.obs_for("goblin")
+        for tick in (0, 5, 10):
+            obs["tick"] = tick
+            ask(b, obs)                         # a catch timer could expire between these
+        self.assertNotIn(0, b.empty)
+        self.assertEqual(b.fruitless.get(0, 0), 0)
+
+    def test_every_elf_start_is_known_not_to_be_a_destination(self):
+        spec = make_spec(path(12), {0: 0, 1: 11}, n_elves=2,
+                         elf_starts=[3, 9], goblin_starts=[2], t_max=80)
+        h, b = goblin_side(spec, {"0": [0], "1": [1]}, [3, 9], [2])
+        moves(b, h)
+        self.assertEqual(b.not_dest, {0: {3, 9}, 1: {3, 9}})
 
 
 class GoblinHalfTest(unittest.TestCase):

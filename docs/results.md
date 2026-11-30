@@ -1,5 +1,9 @@
 # Results on the local simulator
 
+The later review against the PDFs and 72 official game logs, including current
+comparisons, is in [game-review.md](game-review.md). The measurements below
+describe the original version before those fixes.
+
 All numbers are from `sim/`, a re-implementation of the rules. They are not results on the
 site. The opponents here are local baselines, not the site's built-in bots.
 
