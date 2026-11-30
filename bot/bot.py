@@ -526,16 +526,18 @@ def choose_elf_starts(n, carrying, gift_dests, DE, DG, goblin_starts, forbidden,
 
 # --------------------------------------------------------------------------- reading the goblins
 LAMBDA = 0.6             # what one expected catch costs, in gifts
-HALF_LIFE = 10.0         # a gift this many steps away is worth half a gift in hand
+HALF_LIFE = 14.0         # a gift this many steps away is worth half a gift in hand
 CHAIN_LEN = 5            # houses looked ahead along one route
 SEEDS_NEAR = 4           # routes are tried from the nearest houses ...
 SEEDS_SAFE = 4           # ... and from the nearest houses no goblin can reach in time
 P_SAME = 0.9             # chance of a catch by a goblin that can arrive the tick we do
 P_LATE = 0.5             # ... and by one that can arrive the tick after
-EXIT_WEIGHT = 0.6        # how much the risk of the way out of a house counts
-DETOUR_STEPS = 3.0       # steps of detour worth paying to avoid one expected catch
+EXIT_WEIGHT = 0.3        # how much the risk of the way out of a house counts
+DETOUR_STEPS = 6.0       # steps of detour worth paying to avoid one expected catch
 STALL_STEPS = 15.0       # after this many steps of dodging, any trade is taken
 ENDGAME_STEPS = 50.0     # this close to the end an undelivered gift is lost anyway
+HARD_ENTRY_STEPS = 3.0   # a house whose shortest road in is longer than this many steps is "hard"
+HARD_VALUE = 0.6         # what losing a gift for a hard house costs, next to 1.0 for any other
 # A "step" is the map's own unit of time: the usual walk between neighbouring houses.
 
 
@@ -577,10 +579,14 @@ def catch_risk(D_row, gob, ticks, sure=False):
 
 
 # --------------------------------------------------------------------------- goblin moves
-COVER_NODES = 160        # nodes around an elf the goblins try to be able to reach in time
+COVER_NEAR = 100         # the nodes nearest an elf are all weighed ...
+COVER_FAR = 140          # ... the rest of the map through this many samples
+COVER_POWER = 0.5        # how fast a node's worth falls with its distance from the elf
 KAPPA = 0.15             # pull toward the elf, per step of extra distance
 SAME_NODE = 0.4          # two goblins taking the same step: worth this much less
 BALANCE_STEPS = 2.0      # steps a goblin would rather walk than crowd an elf that has company
+CORNER_TICKS = 3         # goblins this close to a standing elf work on cornering it
+STAY_ODDS = 0.5          # how likely the elf is to stand still, next to 1.0 for each step
 
 
 def meet_plan(d, r, max_dwell):
@@ -723,6 +729,8 @@ class Bot:
         self.not_dest = {}        # elf -> nodes it visited without delivering
         self.delivered_at = set() # nodes where a gift was delivered
         self.gscale = None
+        self.taken = {}
+        self.decided = []
 
     def _ensure_maps(self, obs):
         """Maps from what the obs reports, in case a draft step was missed or overruled."""
@@ -883,6 +891,16 @@ class Bot:
         cost = LAMBDA * max(0.25, 1.0 - stall / (STALL_STEPS * scale)) \
             * min(1.0, max(0.0, (self.t_max - tick) / (ENDGAME_STEPS * scale)))
 
+        # what the next catches would take: gifts go in carry order, and one for a hard
+        # house (snowed in, or at the end of a long road) is a small loss
+        hard = HARD_ENTRY_STEPS * scale
+        worth = [0.0]
+        for d in dests:
+            entry = min((w for _, w in self.adjE[d]), default=INF)
+            worth.append(worth[-1] + (HARD_VALUE if entry > hard else 1.0))
+        self.loss = worth                                   # loss[k]: value of the first k gifts
+        self.place = {d: i for i, d in enumerate(dests)}    # place in the carry order
+
         dist_here = {d: DE[d][pos] for d in dests}
         order = sorted(dests, key=lambda d: (dist_here[d], d))
         seeds = order[:SEEDS_NEAR]
@@ -945,6 +963,7 @@ class Bot:
         ticks, cur, target = 0, pos, first
         gained, risk = 0.0, met                             # met: catches on the way out
         best = -1e9
+        loss, place, done = self.loss, self.place, []
         for _ in range(CHAIN_LEN):
             step = DE[target][cur]
             ticks += step
@@ -964,9 +983,15 @@ class Bot:
                         risk += P_LATE
             if risk >= len(left):                           # nothing would be left to deliver
                 break
-            gained += gamma ** ticks
+            # catches take gifts from the front of the carry order: is this one still ours?
+            ahead = place[target] - sum(1 for q in done if q < place[target])
+            if risk <= ahead + 0.5:
+                gained += gamma ** ticks
+            done.append(place[target])
             left.discard(target)
-            value = gained - cost * (risk + (EXIT_WEIGHT * self._exit_risk(target, state, ticks) if left else 0.0))
+            caught = risk + (EXIT_WEIGHT * self._exit_risk(target, state, ticks) if left else 0.0)
+            whole = min(int(caught), len(loss) - 2)
+            value = gained - cost * (loss[whole] + (caught - whole) * (loss[whole + 1] - loss[whole]))
             if value > best:
                 best = value
             if not left:
@@ -1040,6 +1065,8 @@ class Bot:
             else:
                 targets.append((e["idx"], e["node"], 0, None))
         state = {g["idx"]: g for g in obs["goblins"]}
+        self.taken = {}                                     # node -> goblins stepping onto it
+        self.decided = []                                   # (node, ticks until it acts there)
         rest = []
         for i, unit in enumerate(my):
             g = state.get(unit["idx"]) or {}
@@ -1053,6 +1080,7 @@ class Bot:
                 if r == 0 and (x == y or (ticks_of[x].get(y) == 1 and y in legal)):
                     moves[i] = None if x == y else y
                     self.expect.append((unit["idx"], eidx))
+                    self.decided.append((y, 1 + self.destroy_ticks))
                     caught = True
                     break
             if caught:
@@ -1066,6 +1094,7 @@ class Bot:
                         meet = (d, y, frm)
             if meet is not None:
                 d, y, frm = meet
+                self.decided.append((y, d))
                 if x != y:
                     moves[i] = self._hop(x, legal, DG[y])
                 elif dwell < limit:
@@ -1075,6 +1104,8 @@ class Bot:
                 continue
             rest.append((i, x, legal, dwell))
         if rest:
+            rest = self._corner(rest, targets, moves)
+        if rest:
             if self.DG.complete and self.DE.complete:
                 self._cover(rest, targets, obs, moves)
             else:                                           # tables not ready: just close in
@@ -1082,6 +1113,58 @@ class Bot:
                     y = min(targets, key=lambda t: (DG[t[1]][x] + t[2], t[0]))[1]
                     moves[i] = self._hop(x, legal, DG[y])
         return moves
+
+    def _corner(self, rest, targets, moves):
+        """Goblins next to a standing elf take away its next steps.  Returns the goblins left.
+
+        The elf will stay or step over a 1-tick road.  A goblin that ends this tick on that
+        node, or one 1-tick road from it, catches the elf there this tick or the next.  So
+        each goblin near the elf is given the step that takes away the most of the elf's
+        options nobody has taken yet.
+        """
+        DG, ticks_of, limit = self.DG, self.ticks, self.max_dwell - 1
+        used = set()
+        for _, p, r, _ in targets:
+            if r != 0:
+                continue
+            row = DG[p]
+            near = [f for f in rest if f[0] not in used and row[f[1]] <= CORNER_TICKS]
+            if not near:
+                continue
+            open_to_elf = self.adjE[p] if self.adjE is not None else self.adjG[p]
+            options = {p: STAY_ODDS}
+            for q, w in open_to_elf:
+                if w == 1:
+                    options[q] = 1.0
+            while near and options:
+                best = None
+                for f in near:
+                    i, x, legal, dwell = f
+                    steps = list(legal) + ([None] if dwell < limit else [])
+                    for v in steps:
+                        if v is not None and ticks_of[x][v] != 1:
+                            continue                        # a long road gets there too late
+                        spot = x if v is None else v
+                        gain = options.get(x, 0.0) + (options.get(spot, 0.0) if spot != x else 0.0)
+                        around = ticks_of[spot]
+                        for q, odds in options.items():
+                            if q != x and q != spot and around.get(q) == 1:
+                                gain += odds
+                        key = (gain, -row[spot], -i, -spot)
+                        if gain > 0.0 and (best is None or key > best[0]):
+                            best = (key, f, v, spot)
+                if best is None:
+                    break
+                _, f, v, spot = best
+                moves[f[0]] = v
+                used.add(f[0])
+                near.remove(f)
+                self.taken[spot] = self.taken.get(spot, 0) + 1
+                self.decided.append((spot, 1))
+                around = ticks_of[spot]
+                for q in [q for q in options if q == f[1] or q == spot or around.get(q) == 1]:
+                    del options[q]
+        return [f for f in rest if f[0] not in used]
 
     def _goblin_scale(self):
         """Ticks in one step on this map: the usual shortest road out of a node."""
@@ -1113,8 +1196,8 @@ class Bot:
             groups[t[0]].append(f)
         busy = [(node, wait) for node, wait, _ in goblin_threats(
             [g for g in obs["goblins"] if g.get("transit") or (g.get("destroy_timer") or 0) > 0],
-            self.destroy_ticks)]
-        taken = {}
+            self.destroy_ticks)] + self.decided
+        taken = self.taken
         for eidx, y, r, _ in targets:
             group = groups[eidx]
             if not group:
@@ -1122,15 +1205,20 @@ class Bot:
             from_elf = DE[y]
             to_elf = DG[y]
             skip = self.not_dest.get(eidx, ())
-            nodes = [v for v in heapq.nsmallest(COVER_NODES + 40, range(n), key=from_elf.__getitem__)
-                     if from_elf[v] < INF and v != y and v not in skip
-                     and v not in self.delivered_at][:COVER_NODES]
-            if not nodes:
+            # every node that may still be a destination, nearest to the elf first; beyond
+            # the nearest COVER_NEAR only every k-th one, each standing for k nodes
+            ranked = sorted((v for v in range(n) if from_elf[v] < INF and v != y and v not in skip
+                             and v not in self.delivered_at), key=from_elf.__getitem__)
+            if not ranked:
                 for i, x, legal, _ in group:
                     moves[i] = self._hop(x, legal, to_elf)
                 continue
+            far = ranked[COVER_NEAR:]
+            stride = max(1, -(-len(far) // COVER_FAR))
+            nodes = ranked[:COVER_NEAR] + far[stride // 2::stride]
+            weight = [1.0] * min(COVER_NEAR, len(ranked)) + [float(stride)] * len(far[stride // 2::stride])
             due = [r + from_elf[v] + 1 for v in nodes]      # be there by then
-            worth = [1.0 / (2.0 + (r + from_elf[v]) / scale) for v in nodes]
+            worth = [wt / (2.0 + (r + from_elf[v]) / scale) ** COVER_POWER for v, wt in zip(nodes, weight)]
             cover = [0.0] * len(nodes)
             for node, wait in busy:
                 row = DG[node]

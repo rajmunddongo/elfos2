@@ -191,15 +191,20 @@ def play_game(spec, make_a, make_b) -> dict:
 
 
 def load_bot(name: str, proc: bool = False):
-    """A zero-argument factory for the named bot."""
+    """A zero-argument factory for the named bot.
+
+    `mine:LAMBDA=0.8,KAPPA=0.3` loads a separate copy of the bot with those module
+    constants changed, for comparing settings (in-process only).
+    """
     builtin = {"starter": StarterBot, "random": RandomBot, "greedy": GreedyBot}
     if name in builtin:
         return builtin[name]
+    name, _, tweaks = name.partition(":")
     path = os.path.join(ROOT, "bot", "bot.py") if name == "mine" else os.path.abspath(name)
     if not os.path.isfile(path):
         raise SystemExit("no such bot: %s" % name)
     if not proc:
-        mod_name = "_bot_" + "".join(c if c.isalnum() else "_" for c in path)
+        mod_name = "_bot_" + "".join(c if c.isalnum() else "_" for c in path + ":" + tweaks)
         if mod_name in sys.modules:
             mod = sys.modules[mod_name]
         else:
@@ -207,6 +212,11 @@ def load_bot(name: str, proc: bool = False):
             mod = importlib.util.module_from_spec(spec)
             sys.modules[mod_name] = mod
             spec.loader.exec_module(mod)
+            for pair in filter(None, tweaks.split(",")):
+                key, _, value = pair.partition("=")
+                if not hasattr(mod, key):
+                    raise SystemExit("%s has no constant %s" % (name, key))
+                setattr(mod, key, type(getattr(mod, key))(float(value)))
         if hasattr(mod, "Bot"):
             return mod.Bot
     return lambda: ProcBot([sys.executable, path], stderr=sys.stderr)
