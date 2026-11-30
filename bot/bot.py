@@ -390,6 +390,135 @@ def choose_roadblocks(n, adj, DG, budget, deadline, rng):
     return out
 
 
+# --------------------------------------------------------------------------- elf draft
+BALANCE = 1.15           # no elf carries more than this share of an even split
+
+
+def plan_loadout(n_elves, gift_dests, D):
+    """{elf: [gift ids]}: who carries what, and in which order.
+
+    Several elves get compact areas of about the same size.  Within an elf the gifts that
+    cost most to deliver (snowed-in or lonely houses) come first, because a catch always
+    takes the first gift: the Goblins then destroy what was least likely to arrive anyway.
+    """
+    plan = {e: [] for e in range(n_elves)}
+    gids = sorted(gift_dests)
+    if not gids:
+        return plan
+    row = {g: D[gift_dests[g]] for g in gids}
+
+    def dist(a, b):
+        return row[a][gift_dests[b]]
+
+    k = min(n_elves, len(gids))
+    if k <= 1:
+        groups = [list(gids)]
+    else:
+        first = max(gids, key=lambda g: (dist(gids[0], g), -g))
+        seeds = [first]
+        near = {g: dist(first, g) for g in gids}
+        while len(seeds) < k:
+            nxt = max(gids, key=lambda g: (near[g], -g))
+            seeds.append(nxt)
+            for g in gids:
+                d = dist(nxt, g)
+                if d < near[g]:
+                    near[g] = d
+        cap = -(-len(gids) * BALANCE // k)                 # ceiling
+        groups = []
+        for _ in range(4):
+            groups = [[] for _ in seeds]
+            for g in gids:
+                groups[min(range(k), key=lambda i: (dist(seeds[i], g), i))].append(g)
+            for _ in range(len(gids)):                      # even the sizes out
+                big = max(range(k), key=lambda i: len(groups[i]))
+                if len(groups[big]) <= cap:
+                    break
+                g, j = min(((g, j) for g in groups[big] for j in range(k)
+                            if j != big and len(groups[j]) < cap),
+                           key=lambda gj: (dist(seeds[gj[1]], gj[0]) - dist(seeds[big], gj[0]), gj))
+                groups[big].remove(g)
+                groups[j].append(g)
+            middles = [min(grp, key=lambda g: (sum(dist(g, h) for h in grp), g)) if grp else seeds[i]
+                       for i, grp in enumerate(groups)]
+            if middles == seeds:
+                break
+            seeds = middles
+    for e, group in enumerate(groups):
+        if len(group) > 1:
+            hard = {}
+            for g in group:
+                two = sorted(dist(g, h) for h in group if h != g)[:2]
+                hard[g] = sum(two) / len(two)
+            group = sorted(group, key=lambda g: (-hard[g], g))
+        plan[e] = list(group)
+    return plan
+
+
+def choose_elf_starts(n, carrying, gift_dests, DE, DG, goblin_starts, forbidden, deadline):
+    """One start node per elf, chosen after the Goblins' starts are known.
+
+    A gift at d is certain to arrive if the elf gets there two ticks before any goblin can.
+    Each node is scored by the gifts it could deliver that way; the best few are checked
+    with a nearest-first tour and the one that delivers most wins.
+    """
+    clock = time.perf_counter
+    reach = [INF] * n                                       # ticks until a goblin can be there
+    for g in sorted(set(int(x) for x in goblin_starts)):
+        row = DG[g]
+        for v in range(n):
+            if row[v] < reach[v]:
+                reach[v] = row[v]
+    free = [v for v in range(n) if v not in forbidden]
+    allowed = [v for v in free if 3 <= reach[v] < INF] or [v for v in free if reach[v] >= 1] or free
+    fallback = max(allowed, key=lambda v: (reach[v] if reach[v] < INF else -1, -v))
+    starts = []
+    for e in sorted(carrying):
+        dests = [gift_dests[g] for g in carrying[e] if g in gift_dests]
+        if not dests or clock() >= deadline:
+            starts.append(fallback)
+            continue
+        safe = [0.0] * n
+        close = [0.0] * n
+        rows = {}
+        for d in dests:
+            if clock() >= deadline:
+                break
+            row = rows[d] = DE[d]
+            limit = reach[d] - 2
+            for v in allowed:
+                x = row[v]
+                if x < INF:
+                    gain = 1.0 / (2 + x)
+                    close[v] += gain
+                    if x <= limit:
+                        safe[v] += gain
+        best = max(allowed, key=lambda v: (safe[v], close[v], -v))
+        best_value = None
+        for s in heapq.nlargest(12, allowed, key=lambda v: (safe[v], close[v], -v)):
+            if clock() >= deadline:
+                break
+            t, pos, count = 0, s, 0
+            left = set(rows)
+            while left:
+                nxt, step = None, INF
+                for d in left:
+                    x = rows[d][pos]
+                    if x < step and t + x + 2 <= reach[d]:
+                        nxt, step = d, x
+                if nxt is None:
+                    break
+                t += step
+                pos = nxt
+                count += 1
+                left.discard(nxt)
+            value = (count, -t, close[s])
+            if best_value is None or value > best_value:
+                best, best_value = s, value
+        starts.append(best)
+    return starts
+
+
 # --------------------------------------------------------------------------- fallbacks
 def fallback_moves(obs):
     """The starter kit's move: the first legal target, or stay."""
@@ -530,9 +659,16 @@ class Bot:
             self.adjE, self.DE = self.adjG, self.DG       # the same map: one table serves both
 
     def _loadout(self, view):
-        return fallback_reply({"type": "loadout", "view": view})["loadout"]
+        gids = [int(g) for g in view["gift_ids"]]
+        self._set_slow([])                                  # we place no slow tiles: the real map
+        self.DG.work(self.started + DRAFT_BUDGET - 1.0)
+        plan = plan_loadout(int(view["n_elves"]), {g: self.gift_dests[g] for g in gids}, self.DG)
+        return {str(e): gifts for e, gifts in plan.items()}
 
     def _slow_tiles(self, view):
+        if self.DG is None:
+            self._set_slow([])
+        self.DG.work(self.started + DRAFT_BUDGET)           # the step's time goes to the table
         return []
 
     def _goblin_setup(self, view):
@@ -550,7 +686,20 @@ class Bot:
         return starts, [list(b) for b in blocks]
 
     def _elf_starts(self, view):
-        return list(view["default_starts"])
+        deadline = self.started + DRAFT_BUDGET
+        self._set_slow(view.get("slow_tiles"))              # as the engine has them
+        self._set_blocked(view.get("roadblocks"))
+        self.DG.work(self.started + 0.45 * DRAFT_BUDGET)
+        self.DE.work(self.started + 0.85 * DRAFT_BUDGET)
+        carrying = {int(e): [int(g) for g in gifts] for e, gifts in view["carrying"].items()}
+        for e in range(as_int(view.get("n_elves")) or 0):
+            carrying.setdefault(e, [])
+        starts = choose_elf_starts(self.n, carrying, self.gift_dests, self.DE, self.DG,
+                                   view.get("goblin_starts") or [], set(self.gift_dests.values()),
+                                   deadline)
+        if len(starts) != len(view["default_starts"]):
+            raise ValueError("one start per elf expected")
+        return starts
 
     # ---- every tick
     def _elf_moves(self, obs):
