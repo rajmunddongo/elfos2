@@ -38,3 +38,28 @@ def path(n, w=1):
 def square():
     """0-1-2-3-0, all roads 1 tick."""
     return [(0, 1, 1), (1, 2, 1), (2, 3, 1), (3, 0, 1)]
+
+
+def grid(w, h, weight=1):
+    """A w x h grid, node id = y * w + x."""
+    edges = []
+    for y in range(h):
+        for x in range(w):
+            if x + 1 < w:
+                edges.append((y * w + x, y * w + x + 1, weight))
+            if y + 1 < h:
+                edges.append((y * w + x, (y + 1) * w + x, weight))
+    return edges
+
+
+def graph_of(edges, n_nodes=None):
+    """init-style graph {"u": {"v": w}} from (u, v, w) triples."""
+    graph: dict = {}
+    for u, v, w in edges:
+        graph.setdefault(str(u), {})[str(v)] = w
+        graph.setdefault(str(v), {})[str(u)] = w
+    return graph
+
+
+def init_graph(spec):
+    return {str(u): {str(v): w for v, w in nb.items()} for u, nb in spec.graph.items()}

@@ -10,8 +10,10 @@ Layout of this file:
   3. Bot: one method per protocol message
   4. main: the stdin/stdout loop
 """
+import heapq
 import json
 import os
+import random
 import sys
 import time
 import traceback
@@ -34,6 +36,10 @@ def as_int(x):
     if isinstance(x, float) and x == int(x):
         return int(x)
     return None
+
+
+def _or(value, default):
+    return default if value is None else value
 
 
 # --------------------------------------------------------------------------- graphs and distances
@@ -202,6 +208,188 @@ class Apsp:
         self.ring = self.planes = self.reached = self.by_weight = self.active = None
 
 
+class Rows:
+    """rows[u][v]: the distance table of one map.
+
+    Reads the finished all-pairs table when there is one.  Until then each row asked for is
+    searched from its node and kept, so everything still works, only slower.
+    """
+
+    def __init__(self, adj, apsp=None):
+        self.adj = adj
+        self.apsp = apsp
+        self.cache = {}
+
+    def __getitem__(self, u):
+        if self.apsp is not None and self.apsp.rows is not None:
+            return self.apsp.rows[u]
+        row = self.cache.get(u)
+        if row is None:
+            row = self.cache[u] = dial_row(self.adj, u)
+        return row
+
+    @property
+    def complete(self):
+        return self.apsp is not None and self.apsp.rows is not None
+
+    def work(self, deadline):
+        """Spend time until `deadline` on the full table.  True when it is finished."""
+        if self.apsp is None:
+            return False
+        done = self.apsp.run(deadline)
+        if done:
+            self.cache = {}
+        return done
+
+
+# --------------------------------------------------------------------------- goblin draft
+def choose_goblin_starts(n, DG, k, deadline, rng):
+    """k start nodes spread so that no node is far from every goblin.
+
+    Farthest-point selection, then a few rounds of moving each goblin to the middle of the
+    area it is nearest to.  Tiles cut off from the map are ignored.
+    """
+    clock = time.perf_counter
+    reach = []
+    for base in range(min(n, 8)):                      # skip a base that sits on a cut-off tile
+        row = DG[base]
+        part = [v for v in range(n) if row[v] < INF]
+        if len(part) > len(reach):
+            reach = part
+        if 2 * len(reach) > n:
+            break
+    row = DG[reach[0]]
+    first = max(reach, key=lambda v: (row[v], -v))      # a far corner of the map
+    centers = [first]
+    near = list(DG[first])
+    while len(centers) < min(k, len(reach)):
+        nxt = max(reach, key=lambda v: (near[v], -v))
+        if near[nxt] == 0:
+            break
+        centers.append(nxt)
+        row = DG[nxt]
+        for v in reach:
+            if row[v] < near[v]:
+                near[v] = row[v]
+    for _ in range(8):
+        if clock() >= deadline:
+            break
+        rows = [DG[c] for c in centers]
+        areas = [[] for _ in centers]
+        for v in reach:
+            best_i = 0
+            best_d = rows[0][v]
+            for i in range(1, len(rows)):
+                d = rows[i][v]
+                if d < best_d:
+                    best_d = d
+                    best_i = i
+            areas[best_i].append(v)
+        moved = False
+        for i, area in enumerate(areas):
+            if not area:
+                continue
+            row = rows[i]
+            best, best_key = centers[i], (max(row[v] for v in area), sum(row[v] for v in area))
+            for c in (area if len(area) <= 48 else rng.sample(area, 48)):
+                if clock() >= deadline:
+                    break
+                row = DG[c]
+                key = (max(row[v] for v in area), sum(row[v] for v in area))
+                if key < best_key:
+                    best, best_key = c, key
+            if best != centers[i]:
+                centers[i] = best
+                moved = True
+        if not moved:
+            break
+    return [centers[i % len(centers)] for i in range(k)]
+
+
+def alt_distance(adj, u, v, blocked):
+    """Ticks from u to v without the road u-v and without `blocked` roads; INF if none."""
+    dist = {u: 0}
+    heap = [(0, u)]
+    while heap:
+        d, x = heapq.heappop(heap)
+        if x == v:
+            return d
+        if d > dist[x]:
+            continue
+        for y, w in adj[x]:
+            if x == u and y == v:
+                continue
+            if blocked and ((x, y) if x < y else (y, x)) in blocked:
+                continue
+            nd = d + w
+            if nd < dist.get(y, INF):
+                dist[y] = nd
+                heapq.heappush(heap, (nd, y))
+    return INF
+
+
+MIN_DETOUR = 4           # a roadblock must cost the Elves at least this many extra ticks
+DETOUR_CAP = 60          # beyond this a longer detour is not worth more
+TRAFFIC_PAIRS = 120      # sampled node pairs used to estimate how busy a road is
+
+
+def choose_roadblocks(n, adj, DG, budget, deadline, rng):
+    """Up to `budget` roads to close for the Elves, as (low, high) pairs.
+
+    Score = share of sampled shortest paths that use the road, times the detour closing it
+    forces.  Taken greedily; a road is skipped when closing it would cut the map in two.
+    Needs the finished distance table: without it there are no roadblocks.
+    """
+    clock = time.perf_counter
+    if budget <= 0 or not DG.complete or clock() >= deadline:
+        return []
+    row0 = DG[max(range(n), key=lambda v: len(adj[v]))]
+    reach = [v for v in range(n) if row0[v] < INF]
+    if len(reach) < 3:
+        return []
+    pairs = []
+    for _ in range(TRAFFIC_PAIRS):
+        a, b = rng.sample(reach, 2)
+        pairs.append((a, b, DG[a][b]))
+    cands = []
+    for u in reach:
+        ru = DG[u]
+        for v, w in adj[u]:
+            if v < u:
+                continue
+            rv = DG[v]
+            # a quick upper bound on the detour: around through another neighbour of u or v
+            bound = INF
+            for x, wx in adj[v]:
+                if x != u and ru[x] < w + rv[x] and ru[x] + wx < bound:
+                    bound = ru[x] + wx
+            for y, wy in adj[u]:
+                if y != v and rv[y] < w + ru[y] and rv[y] + wy < bound:
+                    bound = rv[y] + wy
+            detour = min(bound - w, DETOUR_CAP)
+            if detour < MIN_DETOUR:
+                continue
+            used = 0
+            for a, b, d in pairs:
+                if ru[a] + w + rv[b] == d or rv[a] + w + ru[b] == d:
+                    used += 1
+            cands.append(((used / TRAFFIC_PAIRS + 0.002) * detour, u, v, w))
+        if clock() >= deadline:
+            return []
+    cands.sort(key=lambda c: (-c[0], c[1], c[2]))
+    blocked = set()
+    out = []
+    for _, u, v, w in cands:
+        if len(out) >= budget or clock() >= deadline:
+            break
+        alt = alt_distance(adj, u, v, blocked)          # in the map as closed so far
+        if alt >= INF or alt - w < MIN_DETOUR:
+            continue                                     # the only way left, or no real detour
+        blocked.add((u, v))
+        out.append((u, v))
+    return out
+
+
 # --------------------------------------------------------------------------- fallbacks
 def fallback_moves(obs):
     """The starter kit's move: the first legal target, or stay."""
@@ -305,6 +493,41 @@ class Bot:
     def _on_init(self, static):
         self.static = static
         self.side = static.get("side")
+        self.n = int(static["n_nodes"])
+        self.graph = static["graph"]
+        self.slow_ticks = as_int(static.get("slow_ticks")) or 0
+        self.destroy_ticks = _or(as_int(static.get("destroy_ticks")), 3)
+        self.max_dwell = _or(as_int(static.get("goblin_max_dwell")), 3)
+        self.t_max = _or(as_int(static.get("t_max")), 10 ** 9)
+        self.gift_dests = {int(g): int(d) for g, d in (static.get("gift_dests") or {}).items()}
+        self.rng = random.Random(20261130)
+        self.slow = None          # slow tiles, once known
+        self.blocked = None       # roadblocks, once known
+        self.adjG = self.adjE = None
+        self.DG = self.DE = None  # distance tables: goblins' map, elves' map
+
+    def _set_slow(self, tiles):
+        """The slow tiles are known: build the map everyone walks on."""
+        slow = frozenset(int(t) for t in tiles or [])
+        if self.DG is not None and slow == self.slow:
+            return
+        self.slow = slow
+        self.adjG = build_adj(self.n, self.graph, slow, self.slow_ticks)
+        self.DG = Rows(self.adjG, Apsp(self.n, self.adjG))
+        self.blocked = None
+        self.adjE = self.DE = None
+
+    def _set_blocked(self, roads):
+        """The roadblocks are known: build the map the Elves walk on."""
+        blocked = frozenset((min(int(u), int(v)), max(int(u), int(v))) for u, v in roads or [])
+        if self.DE is not None and blocked == self.blocked:
+            return
+        self.blocked = blocked
+        if blocked:
+            self.adjE = build_adj(self.n, self.graph, self.slow, self.slow_ticks, blocked)
+            self.DE = Rows(self.adjE, Apsp(self.n, self.adjE))
+        else:
+            self.adjE, self.DE = self.adjG, self.DG       # the same map: one table serves both
 
     def _loadout(self, view):
         return fallback_reply({"type": "loadout", "view": view})["loadout"]
@@ -313,7 +536,18 @@ class Bot:
         return []
 
     def _goblin_setup(self, view):
-        return list(view["default_starts"]), []
+        clock = time.perf_counter
+        deadline = self.started + DRAFT_BUDGET
+        self._set_slow(view.get("slow_tiles"))
+        self.DG.work(self.started + 0.6 * DRAFT_BUDGET)
+        k = as_int(view.get("n_goblins")) or len(view["default_starts"])
+        starts = choose_goblin_starts(self.n, self.DG, k, min(deadline, clock() + 0.4), self.rng)
+        budget = as_int(view.get("n_roadblocks")) or 0
+        blocks = choose_roadblocks(self.n, self.adjG, self.DG, budget,
+                                   min(deadline, clock() + 0.6), self.rng)
+        self._set_blocked(blocks)
+        self.DE.work(deadline)                            # what is left goes to the Elves' table
+        return starts, [list(b) for b in blocks]
 
     def _elf_starts(self, view):
         return list(view["default_starts"])
