@@ -547,6 +547,12 @@ HARD_ENTRY_STEPS = 3.0   # a house whose shortest road in is longer than this ma
 HARD_VALUE = 0.6         # what losing a gift for a hard house costs, next to 1.0 for any other
 # A "step" is the map's own unit of time: the usual walk between neighbouring houses.
 
+# Goblins that simply walk at the nearest elf ("chasers") are recognised by watching them.
+CHASER_MIN_MOVES = 60    # moves that must fit the pattern before it is believed ...
+CHASER_MIN_TICKS = 4     # ... seen over at least this many ticks
+CHASER_LAMBDA = 2.0      # against chasers a catch costs more: waiting them out is free
+CHASER_STALL_STEPS = 60.0
+
 
 def goblin_threats(goblins, destroy_ticks):
     """Per goblin: (node it acts from, ticks until it can act, road it walks as (frm, to) or None).
@@ -733,6 +739,17 @@ class Bot:
         self.elf_detours = {}     # extra ticks spent since the carrying list changed
         self.scale = None         # ticks per step on this map, measured on the first move
         self.gamma = 0.97
+        self.catch_cost = LAMBDA  # what one expected catch costs, against these goblins
+        self.stall_steps = STALL_STEPS
+        # what the elves learn by watching the goblins
+        self.chaser = None        # "road" / "node": they walk at the nearest elf (see _chaser_watch)
+        self.chaser_exact = False # ... and take exactly the roads the built-in bots take
+        self.chaser_dead = set()  # patterns ruled out for this half
+        self.chaser_fit = {"road": 0, "node": 0}
+        self.chaser_off = {"road": 0, "node": 0}    # fitting moves by another shortest road
+        self.chaser_ticks = 0
+        self.cw_prev = None       # last tick's (tick, elves, goblins)
+        self.hop_memo = {}
         # what the goblins learn by watching
         self.prev_elves = None    # last tick's elves, by index
         self.prev_score = 0
@@ -847,6 +864,8 @@ class Bot:
         carrying = obs.get("carrying") or {}
         tick = obs["tick"]
         full = self.DG.complete and self.DE.complete
+        if full:
+            self._chaser_watch(obs)
         moves = []
         for unit in obs["my"]:
             node, legal = unit["node"], unit["legal_targets"]
@@ -882,6 +901,118 @@ class Bot:
                 moves.append(self._elf_simple(node, legal,
                                               [committed] if committed in dests else dests))
         return moves
+
+    def _tree_hop(self, x, t):
+        """The first road from x toward t that the built-in bots take.
+
+        They search from x with a heap of (distance, node); a node's parent is the first
+        node that reached it at its final distance.  So t's parent is the valid predecessor
+        with the least (distance, number), and so on back to x.
+        """
+        key = x * self.n + t
+        hop = self.hop_memo.get(key)
+        if hop is None:
+            row, adj = self.DG[x], self.adjG
+            u = t
+            while True:
+                du = row[u]
+                best, parent = INF, -1
+                for p, w in adj[u]:                          # sorted by node: ties go to the lowest
+                    dp = row[p]
+                    if dp < best and dp + w == du:
+                        best, parent = dp, p
+                if parent == x or parent < 0:
+                    break
+                u = parent
+            if len(self.hop_memo) > 400000:
+                self.hop_memo.clear()
+            hop = self.hop_memo[key] = u
+        return hop
+
+    def _chaser_watch(self, obs):
+        """Do the goblins simply walk at the nearest elf?  Sets self.chaser.
+
+        Two patterns are checked on every move a free goblin makes from a node.  "road"
+        counts an elf on a road at the road's end, and meets one walking in on its road;
+        "node" sees only elves standing on nodes.  Either way the goblin heads for the
+        nearest such place it is not standing on, by a shortest route; with none it stands
+        until the dwell rule moves it on.  One move off a pattern rules it out for the half.
+        A pattern is believed once enough moves have fitted it.
+        """
+        prev, tick = self.cw_prev, obs["tick"]
+        elves, goblins = obs["elves"], obs["goblins"]
+        self.cw_prev = (tick, elves, goblins)
+        dead = self.chaser_dead
+        if prev is None or prev[0] + 1 != tick or len(dead) == 2:
+            return
+        DG, ticks_of, adj = self.DG, self.ticks, self.adjG
+        was_elves, was_goblins = prev[1], prev[2]
+        on_nodes = [e["node"] for e in was_elves if e["node"] is not None]
+        anchors = [e["node"] if e["node"] is not None else e["transit"]["to"] for e in was_elves]
+        walking_in = {}
+        for e in was_elves:
+            if e["node"] is None and e["transit"].get("frm") is not None:
+                walking_in.setdefault(e["transit"]["to"], e["transit"]["frm"])
+        for model in ("road", "node"):
+            if model in dead:
+                continue
+            cands = anchors if model == "road" else on_nodes
+            fit = off = 0
+            for g0, g1 in zip(was_goblins, goblins):
+                x = g0["node"]
+                if x is None or (g0.get("destroy_timer") or 0) > 0 \
+                        or (g1.get("destroy_timer") or 0) > 0:
+                    continue                                 # on a road, busy, or it just caught
+                if g1["node"] is not None:
+                    y = g1["node"] if g1["node"] != x else None
+                else:
+                    y = g1["transit"]["to"]
+                row = DG[x]
+                best = INF
+                for c in cands:
+                    d = row[c]
+                    if 0 < d < best:
+                        best = d
+                forced = walking_in.get(x) if model == "road" else None
+                if forced is not None and y == forced:
+                    fit += 1
+                    continue
+                if best >= INF:                              # nothing to walk at
+                    want = None
+                    if (g0.get("dwell") or 0) >= self.max_dwell and adj[x]:
+                        want = adj[x][0][0]                  # moved on to its lowest neighbour
+                    if y != want:
+                        dead.add(model)
+                        break
+                    fit += 1
+                    continue
+                w = ticks_of[x].get(y) if y is not None else None
+                if w is None:
+                    dead.add(model)
+                    break
+                to_y = DG[y]
+                if not any(row[c] == best and w + to_y[c] == best for c in cands):
+                    dead.add(model)
+                    break
+                fit += 1
+                if forced is not None or y != self._tree_hop(x, min(c for c in cands if row[c] == best)):
+                    off += 1
+            else:
+                self.chaser_fit[model] += fit
+                self.chaser_off[model] += off
+        self.chaser_ticks += 1
+        self.chaser = None
+        for model in ("road", "node"):                       # "road" first: it is the more wary belief
+            if model not in dead and self.chaser_fit[model] >= CHASER_MIN_MOVES \
+                    and self.chaser_ticks >= CHASER_MIN_TICKS:
+                self.chaser = model
+                break
+        self.chaser_exact = self.chaser is not None and self.chaser_off[self.chaser] == 0
+        # Waiting pays against chasers that lose sight of an elf on a road, and when other
+        # elves share the pack.  A lone elf cannot shed a pack that follows it onto roads.
+        wary = self.chaser == "node" or (self.chaser == "road" and len(elves) >= 2)
+        self.catch_cost = CHASER_LAMBDA if wary else LAMBDA
+        self.stall_steps = CHASER_STALL_STEPS if wary else STALL_STEPS
 
     def _elf_observe_motion(self, idx, unit, tick):
         """Track observed standing, arrivals and progress, including time on roads.
@@ -1011,7 +1142,7 @@ class Bot:
             self._elf_note_target(idx, progress[2], pos, tick)
             return self._elf_commit(pos, legal, progress[2], gob, threats, idx=idx, tick=tick)
         # a catch costs less when we have dodged for long, or when the night is almost over
-        cost = LAMBDA * max(0.25, 1.0 - stall / (STALL_STEPS * scale)) \
+        cost = self.catch_cost * max(0.25, 1.0 - stall / (self.stall_steps * scale)) \
             * min(1.0, max(0.0, (self.t_max - tick) / (ENDGAME_STEPS * scale)))
 
         # what the next catches would take: gifts go in carry order, and one for a hard
